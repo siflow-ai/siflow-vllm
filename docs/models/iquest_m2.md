@@ -248,3 +248,11 @@ followed by the original FP32 external sink correction. It never casts P to
 BF16. Small batches split the selected keys to improve GPU occupancy. Component
 checks include an independent FP32 oracle, dynamic graph metadata and padded
 rows. TP8/MTP1 and TP8/MTP3 graph generation match the saved tiny-model baseline.
+
+SWA declares its per-layer sliding window to the native KV manager. The cache
+window is `left_window + 1`, matching M2's inclusive left boundary and current
+token. Native hybrid-cache grouping, page retirement and speculative tail
+retention are reused; the attention kernel's visibility rule is unchanged.
+Full Sparse, Raw Indexer and global MTP caches retain their complete history.
+TP8/MTP1 and MTP3 graph checks retain exact saved greedy outputs after enabling
+native SWA page retirement.

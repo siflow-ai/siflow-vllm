@@ -244,6 +244,11 @@ class M2Attention(nn.Module):
             num_kv_heads=self.kv_heads,
             cache_config=cache_config,
             prefix=f"{prefix}.attn",
+            # HF's left-window bound is inclusive; vLLM's cache window counts
+            # the current token too. Use native HMA for page lifetime/MTP tails.
+            per_layer_sliding_window=self.window + 1
+            if self.window is not None
+            else None,
             attn_backend=M2AttentionBackend,
         )
         object.__setattr__(self.attn, "m2_owner", self)
