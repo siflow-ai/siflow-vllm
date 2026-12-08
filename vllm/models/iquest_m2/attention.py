@@ -15,6 +15,7 @@ from vllm.v1.attention.backends.triton_attn import (
 
 from .decode import attend, index_scores, prepare_index_pool, swa_prefill
 from .flashinfer import prefill
+from .flashinfer_sparse import sparse_prefill, supports_fp32_decode
 from .selection import select_blocks
 
 
@@ -60,15 +61,13 @@ class M2AttentionImpl(TritonAttentionImpl):
             raw_meta = get_forward_context().attn_metadata[owner.index_cache.layer_name]
             idx_q, idx_w = owner.projected
             width = len(owner.targets)
-            pooled = None
-            if not graph_decode:
-                pooled = prepare_index_pool(
-                    owner.index_cache,
-                    raw_meta,
-                    owner.indexer,
-                    max_len,
-                    owner.config.rms_norm_eps,
-                )
+            pooled = prepare_index_pool(
+                owner.index_cache,
+                raw_meta,
+                owner.indexer,
+                max_len,
+                owner.config.rms_norm_eps,
+            )
             for slot, target in enumerate(owner.targets):
                 branch_q = idx_q.chunk(width, dim=-2)[slot]
                 branch_w = idx_w.chunk(width, dim=-1)[slot]
@@ -82,7 +81,7 @@ class M2AttentionImpl(TritonAttentionImpl):
                     max_len,
                     owner.config.rms_norm_eps,
                     pooled=pooled,
-                    tensor_core=not graph_decode,
+                    tensor_core=True,
                     weight_scale=width**0.5
                     if owner.indexer.head_aggregation == "weighted_sum"
                     else 1.0,
@@ -97,6 +96,9 @@ class M2AttentionImpl(TritonAttentionImpl):
                     suffix=owner.config.isa_indexer_fixed_suffix_blocks,
                 )
                 owner.selections[target] = selected
+        # Each target consumes its selection once. Release it after launch
+        # instead of retaining every layer's expanded IDs until forward ends.
+        selected = owner.selections.pop(owner.index) if owner.use_isa else None
         if (
             not owner.use_isa
             and not graph_decode
@@ -113,6 +115,26 @@ class M2AttentionImpl(TritonAttentionImpl):
                 window=owner.window,
                 k_scale=layer._k_scale,
                 v_scale=layer._v_scale,
+            )
+        if (
+            not graph_decode
+            and owner.use_isa
+            and kv_cache.dtype == torch.bfloat16
+            and kv_cache.shape[1] == 1
+            and kv_cache.is_contiguous()
+            and owner.config.isa_indexer_fixed_suffix_blocks > 0
+            and owner.config.isa_indexer_topk % 4 == 0
+            and query.shape[-1] >= 64
+            and supports_fp32_decode()
+        ):
+            return sparse_prefill(
+                query,
+                kv_cache,
+                meta,
+                owner.positions,
+                output,
+                sink=owner.sink_token,
+                selected=selected,
             )
         if (
             not graph_decode
@@ -136,7 +158,7 @@ class M2AttentionImpl(TritonAttentionImpl):
             output,
             sink=owner.sink_token,
             window=owner.window,
-            selected=owner.selections[owner.index] if owner.use_isa else None,
+            selected=selected,
             k_scale=layer._k_scale,
             v_scale=layer._v_scale,
             block_tokens=128,

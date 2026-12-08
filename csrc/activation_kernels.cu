@@ -516,6 +516,28 @@ __global__ void situ_and_mul_kernel(
   }
 }
 
+// Skip remote EP routes before activation. Their workspace rows are not
+// consumed by the following GEMM or pad-aware MoE reduction.
+template <typename scalar_t>
+__global__ void situ_and_mul_local_kernel(
+    scalar_t* __restrict__ out, const scalar_t* __restrict__ input,
+    const int32_t* __restrict__ topk_ids,
+    const int32_t* __restrict__ expert_map, const int num_experts,
+    const int d, const float beta, const float linear_beta) {
+  const int64_t row = blockIdx.x;
+  const int expert = topk_ids[row];
+  if (expert < 0 || expert >= num_experts || expert_map[expert] < 0) return;
+  const bool clamp_up = linear_beta > 0.0f;
+  const float inv_beta = 1.0f / beta;
+  const float inv_linear_beta = clamp_up ? 1.0f / linear_beta : 0.0f;
+  for (int64_t idx = threadIdx.x; idx < d; idx += blockDim.x) {
+    const float g = (float)VLLM_LDG(&input[row * 2 * d + idx]);
+    const float u = (float)VLLM_LDG(&input[row * 2 * d + d + idx]);
+    out[row * d + idx] = (scalar_t)situ_activation(
+        g, u, beta, linear_beta, clamp_up, inv_beta, inv_linear_beta);
+  }
+}
+
 // Match Humming's hardware FP8 conversion. c10::Float8_e4m3fn's software cast
 // can round ties differently from `cvt.rn.satfinite.e4m3.f32`.
 __device__ __forceinline__ c10::Float8_e4m3fn cvt_fp8_hw(float x) {
@@ -1056,6 +1078,29 @@ void situ_and_mul(torch::stable::Tensor& out,    // [..., d]
         vllm::situ_and_mul_kernel<scalar_t><<<grid, block, 0, stream>>>(
             out.mutable_data_ptr<scalar_t>(), input.const_data_ptr<scalar_t>(),
             d, (float)beta, (float)linear_beta);
+      });
+}
+
+void situ_and_mul_local(torch::stable::Tensor& out,
+                        torch::stable::Tensor& input,
+                        torch::stable::Tensor& topk_ids,
+                        torch::stable::Tensor& expert_map,
+                        double beta, double linear_beta) {
+  int d = input.size(-1) / 2;
+  int64_t num_tokens = input.numel() / input.size(-1);
+  STD_TORCH_CHECK(topk_ids.numel() == num_tokens);
+  if (num_tokens == 0) return;
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      input.get_device_index());
+  const cudaStream_t stream = get_current_cuda_stream();
+  VLLM_STABLE_DISPATCH_FLOATING_TYPES(
+      input.scalar_type(), "situ_and_mul_local_kernel", [&] {
+        vllm::situ_and_mul_local_kernel<scalar_t>
+            <<<num_tokens, std::min(d, 128), 0, stream>>>(
+                out.mutable_data_ptr<scalar_t>(), input.const_data_ptr<scalar_t>(),
+                topk_ids.const_data_ptr<int32_t>(),
+                expert_map.const_data_ptr<int32_t>(), expert_map.numel(), d,
+                (float)beta, (float)linear_beta);
       });
 }
 

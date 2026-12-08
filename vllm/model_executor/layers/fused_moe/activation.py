@@ -369,14 +369,33 @@ def apply_moe_activation(
         assert config.activation_situ_beta is not None, (
             "SITU requires activation_situ_beta from FusedMoEConfig"
         )
-        torch.ops._C.situ_and_mul(
-            output,
-            input,
-            config.activation_situ_beta,
-            -1.0
-            if config.activation_situ_linear_beta is None
-            else config.activation_situ_linear_beta,
-        )
+        if (
+            topk_ids is not None
+            and expert_map is not None
+            and topk_ids.dtype == torch.int32
+            and expert_map.dtype == torch.int32
+            and input.dtype == torch.bfloat16
+            and hasattr(torch.ops._C, "situ_and_mul_local")
+        ):
+            torch.ops._C.situ_and_mul_local(
+                output,
+                input,
+                topk_ids,
+                expert_map,
+                config.activation_situ_beta,
+                -1.0
+                if config.activation_situ_linear_beta is None
+                else config.activation_situ_linear_beta,
+            )
+        else:
+            torch.ops._C.situ_and_mul(
+                output,
+                input,
+                config.activation_situ_beta,
+                -1.0
+                if config.activation_situ_linear_beta is None
+                else config.activation_situ_linear_beta,
+            )
     elif activation == MoEActivation.SWIGLUOAI:
         torch.ops._C.swigluoai_and_mul(output, input)
     elif activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE:

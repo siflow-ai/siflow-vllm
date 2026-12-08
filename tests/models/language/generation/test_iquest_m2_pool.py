@@ -7,17 +7,21 @@ import torch
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 
+@pytest.mark.parametrize("heads", [4, 8])
+@pytest.mark.parametrize("pad_width", [False, True])
 @pytest.mark.parametrize("rope", [0, 64])
 @pytest.mark.parametrize(
     "lengths,queries", [([91, 67, 48], [19, 1, 5]), ([17], [17]), ([32768], [32])]
 )
-def test_prepared_pool_preserves_scores_and_causality(rope, lengths, queries):
+def test_prepared_pool_preserves_scores_and_causality(
+    heads, pad_width, rope, lengths, queries
+):
     from vllm.models.iquest_m2.decode import index_scores, prepare_index_pool
 
     torch.manual_seed(91)
-    dim, page, heads = 128, 16, 4
-    width = max(lengths)
-    pages = (width + page - 1) // page
+    dim, page = 128, 16
+    width = 2 ** max(lengths).bit_length() if pad_width else max(lengths)
+    pages = (max(lengths) + page - 1) // page
     cache = torch.randn(
         len(lengths) * pages, 1, page, 2 * dim, device="cuda", dtype=torch.bfloat16
     )
@@ -73,7 +77,7 @@ def test_prepared_pool_preserves_scores_and_causality(rope, lengths, queries):
     )
     torch.testing.assert_close(tensor_core, baseline, atol=2e-5, rtol=2e-5)
 
-    if width == 32768:
+    if max(lengths) == 32768:
         from vllm.models.iquest_m2.selection import select_blocks
 
         expected_ids, _ = select_blocks(
@@ -94,3 +98,73 @@ def test_prepared_pool_preserves_scores_and_causality(rope, lengths, queries):
             query, weights, raw, meta, pos, indexer, width, 1e-6, pooled=changed
         )
         torch.testing.assert_close(result[row], actual[row], atol=0, rtol=0)
+
+
+def test_pooled_graph_changes_request_boundaries_and_partial_groups():
+    from types import SimpleNamespace as S
+
+    from vllm.models.iquest_m2 import decode as m
+
+    torch.manual_seed(841)
+    d = 128
+    cap = 256
+    page = 16
+    raw = S(
+        kv_cache=torch.randn(12, 1, page, 2 * d, device="cuda", dtype=torch.bfloat16)
+    )
+    meta = S(
+        max_query_len=4,
+        query_start_loc=torch.tensor([0, 2, 4, 4], device="cuda", dtype=torch.int32),
+        seq_lens=torch.tensor([63, 49, 0], device="cuda", dtype=torch.int32),
+        block_table=torch.randperm(12, device="cuda").int().view(3, 4),
+    )
+    idx = S(
+        head_dim=d,
+        rope_dim=64,
+        k_norm=S(weight=torch.randn(d, device="cuda", dtype=torch.bfloat16)),
+        rotary_emb=S(
+            inv_freq=10000000.0
+            ** (-torch.arange(0, 64, 2, device="cuda", dtype=torch.float32) / 64)
+        ),
+    )
+    q = torch.randn(8, 4, d, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(8, 4, device="cuda", dtype=torch.bfloat16)
+    pos = torch.tensor([61, 62, 47, 48, 0, 0, 0, 0], device="cuda")
+
+    def run():
+        return m.index_scores(
+            q,
+            w,
+            raw,
+            meta,
+            pos,
+            idx,
+            cap,
+            1e-6,
+            pooled=m.prepare_index_pool(raw, meta, idx, cap, 1e-6),
+            tensor_core=True,
+        )
+
+    run()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = run()
+    for starts, lengths, positions in [
+        ([0, 2, 4, 4], [63, 49, 0], [61, 62, 47, 48]),
+        ([0, 0, 3, 5], [0, 51, 64], [48, 49, 50, 62, 63]),
+        ([0, 1, 1, 3], [18, 0, 55], [17, 53, 54]),
+    ]:
+        meta.query_start_loc.copy_(
+            torch.tensor(starts, device="cuda", dtype=torch.int32)
+        )
+        meta.seq_lens.copy_(torch.tensor(lengths, device="cuda", dtype=torch.int32))
+        pos[: len(positions)].copy_(torch.tensor(positions, device="cuda"))
+        ref = m.index_scores(q, w, raw, meta, pos, idx, cap, 1e-6)
+        graph.replay()
+        torch.cuda.synchronize()
+        n = starts[-1]
+        torch.testing.assert_close(out[:n], ref[:n], atol=3e-6, rtol=1e-5)
+        assert torch.equal(
+            out[:n].topk(8).indices.sort().values, ref[:n].topk(8).indices.sort().values
+        )

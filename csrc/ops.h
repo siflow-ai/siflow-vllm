@@ -573,6 +573,12 @@ void swigluoai_and_mul(torch::stable::Tensor& out, torch::stable::Tensor& input,
                        double alpha = 1.702, double limit = 7.0);
 void situ_and_mul(torch::stable::Tensor& out, torch::stable::Tensor& input,
                   double beta = 1.0, double linear_beta = -1.0);
+
+void situ_and_mul_local(torch::stable::Tensor& out,
+                        torch::stable::Tensor& input,
+                        torch::stable::Tensor& topk_ids,
+                        torch::stable::Tensor& expert_map,
+                        double beta, double linear_beta);
 void situ_and_mul_quant(
     torch::stable::Tensor& out, torch::stable::Tensor& scale,
     torch::stable::Tensor& input, double beta = 1.0, double linear_beta = -1.0,

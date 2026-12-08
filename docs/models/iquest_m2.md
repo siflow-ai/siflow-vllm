@@ -114,15 +114,17 @@ only offline references.
 
 | Component | Backend |
 |---|---|
-| SWA, all step types | Paged Triton with inclusive window and learned sink keys |
-| Sparse, all step types | Paged Triton preserving FP32 probabilities/PV and external sink correction |
+| SWA prefill/mixed | Tiled paged Triton with BF16 P/PV and learned sink keys |
+| SWA decode | Paged Triton with inclusive window and learned sink keys |
+| Sparse prefill/mixed, supported BF16 cache | FlashInfer SIMT, FP32 output and external sink correction before BF16 store |
+| Sparse decode and fallback | Paged Triton preserving FP32 probabilities/PV and external sink correction |
 | Global/MTP prefill, head size at least 64 | FlashInfer FA3 with sink keys prepended, zero sink values, bottom-right causal alignment |
 | Global/MTP decode and small test heads | Paged Triton |
 | Indexer projections | vLLM ReplicatedLinear, BF16 |
 | Indexer query transform and four-token mean/key scores | Fused Triton |
 | Indexer Top-K | FlashInfer stable CUDA Top-K plus Triton ordering/expansion |
 | Norm, RoPE and sink routing | Rounding-preserving Triton |
-| Quantized linears/experts | Existing Marlin backends |
+| Quantized linears/experts | Existing Marlin for decode; native BF16 GEMMs for large batches, dequantizing the same checkpoint values |
 | BF16 MTP experts | Existing vLLM Triton FusedMoE |
 
 The FlashInfer prefill helper also supports an FA2 custom-mask SWA path for
@@ -134,9 +136,9 @@ the tested custom SWA mask. M2 Sparse is GQA with head size 128, not DeepSeek's
 replacements. Changing P to BF16 to call FA is not part of this adaptation.
 FlashInfer's separate SIMT decode code does use FP32 probability/value
 accumulation and exposes an FP32 output option. That is a further reuse
-candidate, requiring a graph-safe mapping from M2's four-token selected blocks
+backend for eager prefill and mixed steps. Graph decode still requires a graph-safe mapping from M2's four-token selected blocks
 to paged KV (including partial final blocks) and sink correction before the BF16
-cast; it is not interchangeable with the FA2/FA3 tensor-core prefill API.
+cast. It is not interchangeable with the FA2/FA3 tensor-core prefill API.
 
 FlashInfer JIT requires a matching CUDA compiler. The validated runtime uses
 CUDA 12.9 NVCC and curand headers; the image's CUDA 12.3 compiler rejects the
@@ -171,3 +173,34 @@ and native/byte FP8 KV with mixed requests. Backend validation and performance
 artifacts are under:
 
 `/volume/hisys-share/alan/codex/m2-cuda-attention-backends-20261209/`
+
+## H20 throughput experiments
+
+`tools/iquest_m2/flashinfer-fp32-output.patch` records the two changes needed
+with FlashInfer 0.7.0.post1 to expose FP32 SIMT output and compile generic
+512-bit copy instantiations. Apply against that dependency package, then warm
+its JIT kernels before measurement. Without FP32-output capability, Sparse
+attention retains the native Triton fallback. Tensor-core attention with BF16
+probabilities is not used for Sparse attention.
+
+M2 retains the original checkpoint FP8 tensors alongside the Marlin packed
+layout. Small batches use the existing Marlin W8A16 backend. Large batches
+use a fused FP8/E8M0-to-BF16 conversion and native BF16 cuBLAS/Triton MoE;
+activations and KV remain BF16, without extra activation quantization. The
+MoE switch is 16384 tokens; the linear switch is 1024 tokens. These are local
+H20 crossover measurements, not device-independent tuning. EPLB is excluded
+from the hybrid expert path because its retained checkpoint layout would
+also need to participate in expert rebalancing. Other quantization methods
+are unchanged. These paths require disabling BF16 reduced-precision GEMM
+reductions when reproducing the FP32-accumulation measurements.
+
+The SiTU local-route kernel skips remote EP rows only when the native MoE
+GEMMs also skip them, and only for BF16 inputs with int32 route metadata.
+Its arithmetic matches the existing CUDA SiTU activation; unsupported cases
+retain that operator. The test runtime loads an isolated build of the new
+operator; standard builds compile the registered operator into `_C`.
+
+Current artifacts and intermediate results are in:
+`/volume/hisys-share/alan/codex/m2-cuda-throughput-300-20261209/`.
+A short-output warmup or a component microbenchmark does not establish the
+32-request, 32K-input/1K-output overall throughput target.

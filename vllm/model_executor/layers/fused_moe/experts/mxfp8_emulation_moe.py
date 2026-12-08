@@ -113,7 +113,7 @@ class Mxfp8EmulationTritonExperts(Mxfp8TritonExpertsBase):
                 activation_config=self.activation_config,
             )
             return
-        super().activation(activation, output, input)
+        super().activation(activation, output, input, **kwargs)
 
     def apply(
         self,

@@ -105,34 +105,35 @@ def _prepare_pool(
     req = tl.program_id(0)
     blocks = tl.program_id(1) * B + tl.arange(0, B)
     length = tl.load(SEQ + req)
-    start = blocks * 4
-    valid = (blocks < NBLOCK) & (start + 4 <= length)
-    keys = _pool_keys(
-        RAW,
-        TABLE,
-        K_GAMMA,
-        INV_FREQ,
-        req,
-        start,
-        tl.full((B,), 4, tl.int32),
-        valid,
-        length,
-        length - 1,
-        raw_sb,
-        raw_sn,
-        table_s,
-        PAGE,
-        D,
-        B,
-        ROPE,
-        EPS,
-    )
-    dims = tl.arange(0, D)
-    tl.store(
-        OUT + (req * NBLOCK + blocks[:, None]) * D + dims[None, :],
-        keys,
-        (blocks < NBLOCK)[:, None],
-    )
+    if tl.program_id(1) * B * 4 < length:
+        start = blocks * 4
+        valid = (blocks < NBLOCK) & (start + 4 <= length)
+        keys = _pool_keys(
+            RAW,
+            TABLE,
+            K_GAMMA,
+            INV_FREQ,
+            req,
+            start,
+            tl.full((B,), 4, tl.int32),
+            valid,
+            length,
+            length - 1,
+            raw_sb,
+            raw_sn,
+            table_s,
+            PAGE,
+            D,
+            B,
+            ROPE,
+            EPS,
+        )
+        dims = tl.arange(0, D)
+        tl.store(
+            OUT + (req * NBLOCK + blocks[:, None]) * D + dims[None, :],
+            keys,
+            (blocks < NBLOCK)[:, None],
+        )
 
 
 @triton.jit(do_not_specialize=["NREQ"])
@@ -185,7 +186,7 @@ def _index_scores(
         if USE_POOL:
             normalized = tl.load(
                 POOL + (req * NBLOCK + blocks[:, None]) * D + dims[None, :],
-                (blocks < NBLOCK)[:, None],
+                ((blocks < NBLOCK) & (blocks * 4 < length))[:, None],
                 0,
             )
             # The query's final group can contain one to three tokens. Its
@@ -280,13 +281,20 @@ def query_tiles(meta, num_queries, block_size):
     queues = getattr(meta, "m2_query_tiles", None)
     if queues is None:
         queues = meta.m2_query_tiles = {}
-    if block_size not in queues:
-        requests = meta.query_start_loc.shape[0] - 1
+    requests = meta.query_start_loc.shape[0] - 1
+    created = block_size not in queues
+    if created:
         capacity = triton.cdiv(num_queries, block_size) + requests
         req = torch.full(
             (capacity,), -1, dtype=torch.int32, device=meta.query_start_loc.device
         )
         row = torch.empty_like(req)
+        queues[block_size] = req, row
+    if created or torch.cuda.is_current_stream_capturing():
+        req, row = queues[block_size]
+        # Graph replay can change request boundaries in the same padded batch.
+        # Clear unused queue entries before rebuilding the active tiles.
+        req.fill_(-1)
         _build_query_tiles[(requests,)](
             meta.query_start_loc,
             req,
@@ -296,7 +304,6 @@ def query_tiles(meta, num_queries, block_size):
             block_size,
             triton.next_power_of_2(triton.cdiv(meta.max_query_len, block_size)),
         )
-        queues[block_size] = req, row
     return queues[block_size]
 
 
@@ -342,51 +349,71 @@ def _index_scores_gemm(
         active = row < end
         pos = tl.load(POS + row, active, 0)
         length = tl.load(SEQ + req)
-        keys = tl.load(
-            POOL + (req * NBLOCK + block[None, :]) * D + dim[:, None],
-            (block < NBLOCK)[None, :],
-            0,
-        )
-        scores = tl.full((BQ, BK), 0, tl.float32)
-        # Only one partial group per query; preserve its query-specific mean.
-        partial = _pool_keys(
-            RAW,
-            TABLE,
-            K_GAMMA,
-            INV_FREQ,
-            req,
-            pos // 4 * 4,
-            pos % 4 + 1,
-            active,
-            length,
-            pos,
-            raw_sb,
-            raw_sn,
-            table_s,
-            PAGE,
-            D,
-            BQ,
-            ROPE,
-            EPS,
-        )
-        for head in range(H):
-            query = tl.load(
-                Q + row[:, None] * q_s0 + head * q_s1 + dim[None, :], active[:, None], 0
+        max_pos = tl.max(tl.where(active, pos, -1), 0)
+        min_pos = tl.min(tl.where(active, pos, 2147483647), 0)
+        if tl.program_id(1) * BK * 4 <= max_pos:
+            keys = tl.load(
+                POOL + (req * NBLOCK + block[None, :]) * D + dim[:, None],
+                ((block < NBLOCK) & (block * 4 < length))[None, :],
+                0,
             )
-            dots = tl.dot(query, keys, out_dtype=tl.float32)
-            partial_dot = tl.sum(query.to(tl.float32) * partial.to(tl.float32), 1)
-            dots = tl.where(
-                ((block[None, :] == pos[:, None] // 4) & (pos[:, None] % 4 != 3)),
-                partial_dot[:, None],
-                dots,
+            scores = tl.full((BQ, BK), 0, tl.float32)
+            # Only one partial group per query; preserve its query-specific mean.
+            needs_partial = (tl.program_id(1) * BK <= max_pos // 4) & (
+                tl.program_id(1) * BK + BK > min_pos // 4
             )
-            weight = tl.load(W + row * w_s0 + head, active, 0).to(tl.float32)
-            weight = (weight * WEIGHT_SCALE).to(tl.bfloat16).to(tl.float32)
-            scores += tl.maximum(dots, 0) * weight[:, None]
-        scores *= SCALE
-        scores = tl.where(
-            (block[None, :] * 4 <= pos[:, None]) & (length > 0), scores, -float("inf")
-        )
+            partial = tl.full((BQ, D), 0, tl.bfloat16)
+            if needs_partial:
+                partial = _pool_keys(
+                    RAW,
+                    TABLE,
+                    K_GAMMA,
+                    INV_FREQ,
+                    req,
+                    pos // 4 * 4,
+                    pos % 4 + 1,
+                    active,
+                    length,
+                    pos,
+                    raw_sb,
+                    raw_sn,
+                    table_s,
+                    PAGE,
+                    D,
+                    BQ,
+                    ROPE,
+                    EPS,
+                )
+            for head in range(H):
+                query = tl.load(
+                    Q + row[:, None] * q_s0 + head * q_s1 + dim[None, :],
+                    active[:, None],
+                    0,
+                )
+                dots = tl.dot(query, keys, out_dtype=tl.float32)
+                if needs_partial:
+                    partial_dot = tl.sum(
+                        query.to(tl.float32) * partial.to(tl.float32), 1
+                    )
+                    dots = tl.where(
+                        (
+                            (block[None, :] == pos[:, None] // 4)
+                            & (pos[:, None] % 4 != 3)
+                        ),
+                        partial_dot[:, None],
+                        dots,
+                    )
+                weight = tl.load(W + row * w_s0 + head, active, 0).to(tl.float32)
+                weight = (weight * WEIGHT_SCALE).to(tl.bfloat16).to(tl.float32)
+                scores += tl.maximum(dots, 0) * weight[:, None]
+            scores *= SCALE
+            scores = tl.where(
+                (block[None, :] * 4 <= pos[:, None]) & (length > 0),
+                scores,
+                -float("inf"),
+            )
+        else:
+            scores = tl.full((BQ, BK), -float("inf"), tl.float32)
         tl.store(
             OUT + row[:, None] * NBLOCK + block[None, :],
             scores,

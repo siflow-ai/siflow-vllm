@@ -309,6 +309,11 @@ class M2DecoderLayer(nn.Module):
             config.first_layer_ffn_out_scale if self.first else config.ffn_out_scale
         )
 
+        if quant_config is not None:
+            from .hybrid import install_hybrid_backends
+
+            install_hybrid_backends(self)
+
     def forward(self, x, positions, selections):
         normalized = self.input_layernorm(x)
         residual = x.float() if self.first else normalized.float()

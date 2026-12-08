@@ -221,6 +221,8 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             activation,
             output,
             input,
+            topk_ids=kwargs.get("topk_ids"),
+            expert_map=kwargs.get("expert_map"),
         )
 
     def workspace_shapes(
@@ -516,7 +518,11 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             )
         else:
             self.activation(
-                activation, intermediate_cache2, intermediate_cache1.view(-1, N)
+                activation,
+                intermediate_cache2,
+                intermediate_cache1.view(-1, N),
+                topk_ids=topk_ids if skip_invalid else None,
+                expert_map=expert_map if skip_invalid else None,
             )
 
             qintermediate_cache2, a2q_scale = moe_kernel_quantize_input(
