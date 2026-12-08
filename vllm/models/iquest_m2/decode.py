@@ -559,8 +559,12 @@ def _attention(
     tl.store(OUT + row * HQ * D + head * D + dims, accumulator)
 
 
-def prepare_index_pool(raw_layer, meta, indexer, max_len, eps):
-    """Prepare only complete four-token groups, once for both query branches."""
+def prepare_index_pool(raw_layer, meta, indexer, max_len, eps, positions=None):
+    """Prepare completed groups, reusing BF16 physical-page state when available."""
+    if positions is not None and raw_layer.kv_cache.dtype == torch.bfloat16:
+        from .pool import cached_index_pool
+
+        return cached_index_pool(raw_layer, meta, indexer, max_len, eps, positions)
     cache = raw_layer.kv_cache
     blocks = triton.cdiv(max_len, 4)
     pooled = torch.empty(

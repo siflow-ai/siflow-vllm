@@ -206,7 +206,7 @@ def test_empty_indexer_rank_pads_without_launching_zero_row_topk(monkeypatch, ro
         rank_in_group = 7
 
         def all_gather(self, value, dim=0):
-            assert value.shape == ((rows + 7) // 8, topk)
+            assert value.shape == ((rows + 7) // 8, topk // 4)
             assert bool((value == max_len).all())
             return value.repeat(8, 1)
 

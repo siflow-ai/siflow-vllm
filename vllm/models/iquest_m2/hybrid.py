@@ -49,7 +49,24 @@ def _dequant(WEIGHT, SCALE, OUT, N: tl.constexpr, B: tl.constexpr):
     tl.store(OUT + index, result.to(tl.uint16).to(tl.bfloat16, bitcast=True), index < N)
 
 
-def dequantize(weight, scales):
+@triton.jit
+def _dequant_normal(W, S, OUT, N: tl.constexpr, B: tl.constexpr):
+    i = tl.program_id(0) * B + tl.arange(0, B)
+    w = tl.load(W + i, i < N, 0.0).to(tl.float32)
+    exp = tl.load(S + i // 32, i < N, 127).to(tl.uint32)
+    scale = (exp << 23).to(tl.float32, bitcast=True)
+    tl.store(OUT + i, w * scale, i < N)
+
+
+def _normal_scales(scales):
+    # Check once at load, never in the inference/CUDA graph path. E4M3 values
+    # times these powers of two remain normal in BF16 (or zero/NaN), so the
+    # multiplication is exact and cannot flush a BF16 subnormal to zero.
+    low, high = torch.aminmax(scales.view(torch.uint8))
+    return low.item() >= 10 and high.item() <= 246
+
+
+def dequantize(weight, scales, normal_range=False):
     if weight.dtype != torch.float8_e4m3fn or scales.element_size() != 1:
         raise ValueError("Expected MXFP8 E4M3 weights and byte E8M0 scales")
     if not weight.is_contiguous() or not scales.is_contiguous():
@@ -57,6 +74,16 @@ def dequantize(weight, scales):
     if weight.shape[-1] % 32 or scales.numel() != weight.numel() // 32:
         raise ValueError("MXFP8 scales must contain one exponent per 32 weights")
     output = torch.empty_like(weight, dtype=torch.bfloat16)
+    if normal_range:
+        _dequant_normal[(triton.cdiv(weight.numel(), 4096),)](
+            weight,
+            scales.view(torch.uint8),
+            output,
+            weight.numel(),
+            4096,
+            num_warps=4,
+        )
+        return output
     _dequant[(triton.cdiv(weight.numel(), 1024),)](
         weight,
         scales.view(torch.uint8),
@@ -78,6 +105,7 @@ class M2HybridLinear(MarlinMxfp8LinearKernel):
             layer.weight_scale[:n, : k // 32].contiguous().detach(),
             persistent=False,
         )
+        layer.m2_normal_scales = _normal_scales(layer.m2_raw_scale)
         if getattr(layer, "bias", None) is not None:
             layer.register_buffer("m2_raw_bias", layer.bias.detach(), persistent=False)
         super().process_weights_after_loading(layer)
@@ -85,7 +113,9 @@ class M2HybridLinear(MarlinMxfp8LinearKernel):
     def apply_weights(self, layer, x, bias=None):
         if x.numel() // x.shape[-1] < self.prefill_min_tokens:
             return super().apply_weights(layer, x, bias)
-        weight = dequantize(layer.m2_raw_weight, layer.m2_raw_scale)
+        weight = dequantize(
+            layer.m2_raw_weight, layer.m2_raw_scale, layer.m2_normal_scales
+        )
         return F.linear(x, weight, layer.m2_raw_bias if bias is not None else None)
 
 
@@ -99,6 +129,8 @@ class M2HybridMoE(ModelOptMxFp8FusedMoE):
             layer.register_buffer(
                 "m2_raw_" + name, getattr(layer, name).detach(), persistent=False
             )
+        layer.m2_normal_w13 = _normal_scales(layer.m2_raw_w13_weight_scale)
+        layer.m2_normal_w2 = _normal_scales(layer.m2_raw_w2_weight_scale)
         super().process_weights_after_loading(layer)
         self.prefill_kernel = make_unquantized_moe_kernel(
             FusedMoEQuantConfig.make(None),
@@ -115,8 +147,12 @@ class M2HybridMoE(ModelOptMxFp8FusedMoE):
             return super().apply(
                 layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input
             )
-        w13 = dequantize(layer.m2_raw_w13_weight, layer.m2_raw_w13_weight_scale)
-        w2 = dequantize(layer.m2_raw_w2_weight, layer.m2_raw_w2_weight_scale)
+        w13 = dequantize(
+            layer.m2_raw_w13_weight, layer.m2_raw_w13_weight_scale, layer.m2_normal_w13
+        )
+        w2 = dequantize(
+            layer.m2_raw_w2_weight, layer.m2_raw_w2_weight_scale, layer.m2_normal_w2
+        )
         return self.prefill_kernel.apply(
             x,
             w13,

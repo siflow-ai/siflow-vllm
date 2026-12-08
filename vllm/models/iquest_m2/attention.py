@@ -67,6 +67,7 @@ class M2AttentionImpl(TritonAttentionImpl):
                 owner.indexer,
                 max_len,
                 owner.config.rms_norm_eps,
+                positions=owner.positions,
             )
             for slot, target in enumerate(owner.targets):
                 branch_q = idx_q.chunk(width, dim=-2)[slot]
@@ -144,6 +145,18 @@ class M2AttentionImpl(TritonAttentionImpl):
                 output,
                 sink=owner.sink_token,
                 window=owner.window,
+            )
+        if graph_decode and owner.use_isa and kv_cache.dtype == torch.bfloat16:
+            from .sparse_decode import sparse_decode
+
+            return sparse_decode(
+                query,
+                kv_cache,
+                meta,
+                owner.positions,
+                output,
+                sink=owner.sink_token,
+                selected=selected,
             )
         return attend(
             query,

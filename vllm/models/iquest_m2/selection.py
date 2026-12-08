@@ -48,6 +48,7 @@ def _sort_expand(
     NREQ,
     NR: tl.constexpr,
     B: tl.constexpr,
+    COMPACT: tl.constexpr,
 ):
     row = tl.program_id(0)
     offsets = tl.arange(0, B)
@@ -61,17 +62,20 @@ def _sort_expand(
     req, active = _request_row(QSTART, row, NREQ, NR)
     position = tl.load(POS + row)
     length = tl.load(SEQ + req)
-    for lane in tl.static_range(4):
+    width: tl.constexpr = TOPK // 4 if COMPACT else TOPK
+    for lane in tl.static_range(1 if COMPACT else 4):
         token = ids * 4 + lane
         valid = active & (offsets < K) & (token < length) & (token <= position)
-        target = row * TOPK + offsets * 4 + lane
+        target = row * width + offsets if COMPACT else row * TOPK + offsets * 4 + lane
         tl.store(
             OUT + target, tl.where(valid, token, SENTINEL), offsets * 4 + lane < TOPK
         )
         tl.store(VALID + target, valid, offsets * 4 + lane < TOPK)
 
 
-def select_blocks(scores, positions, meta, *, topk, max_len, prefix=0, suffix=32):
+def select_blocks(
+    scores, positions, meta, *, topk, max_len, prefix=0, suffix=32, compact=False
+):
     from flashinfer import top_k
 
     if topk % 4:
@@ -97,7 +101,9 @@ def select_blocks(scores, positions, meta, *, topk, max_len, prefix=0, suffix=32
         tie_break=1,
         dsa_graph_safe=True,
     )
-    selected = torch.empty((rows, topk), device=scores.device, dtype=torch.int32)
+    selected = torch.empty(
+        (rows, topk // 4 if compact else topk), device=scores.device, dtype=torch.int32
+    )
     valid = torch.empty_like(selected, dtype=torch.bool)
     _sort_expand[(rows,)](
         values,
@@ -113,11 +119,56 @@ def select_blocks(scores, positions, meta, *, topk, max_len, prefix=0, suffix=32
         requests,
         triton.next_power_of_2(requests),
         triton.next_power_of_2(max(k, topk // 4)),
+        compact,
     )
     return selected, valid
 
 
 INDEXER_PARALLEL_MIN_TOKENS = 2048
+
+
+@triton.jit(do_not_specialize=["NREQ"])
+def _expand_gathered(
+    BASE,
+    POS,
+    QSTART,
+    SEQ,
+    OUT,
+    TOPK: tl.constexpr,
+    SENTINEL: tl.constexpr,
+    NREQ,
+    NR: tl.constexpr,
+    B: tl.constexpr,
+):
+    row = tl.program_id(0)
+    slot = tl.arange(0, B)
+    base = tl.load(BASE + row * (TOPK // 4) + slot // 4, slot < TOPK, SENTINEL)
+    token = base + slot % 4
+    req, active = _request_row(QSTART, row, NREQ, NR)
+    position = tl.load(POS + row)
+    length = tl.load(SEQ + req)
+    valid = active & (base < SENTINEL) & (token <= position) & (token < length)
+    tl.store(OUT + row * TOPK + slot, tl.where(valid, token, SENTINEL), slot < TOPK)
+
+
+def expand_gathered(selected, positions, meta, *, topk, max_len):
+    output = torch.empty(
+        (selected.shape[0], topk), device=selected.device, dtype=torch.int32
+    )
+    requests = meta.query_start_loc.shape[0] - 1
+    _expand_gathered[(selected.shape[0],)](
+        selected,
+        positions,
+        meta.query_start_loc,
+        meta.seq_lens,
+        output,
+        topk,
+        max_len,
+        requests,
+        triton.next_power_of_2(requests),
+        triton.next_power_of_2(topk),
+    )
+    return output
 
 
 def _local_metadata(meta, begin, end):
@@ -150,6 +201,7 @@ def select_index_blocks(
     """Partition eager query rows; each row retains every Indexer head."""
     rows = query.shape[0]
     parallel = group is not None and rows >= INDEXER_PARALLEL_MIN_TOKENS
+    full_positions, full_meta = positions, meta
     if parallel:
         chunk = triton.cdiv(rows, group.world_size)
         begin = min(group.rank_in_group * chunk, rows)
@@ -159,7 +211,7 @@ def select_index_blocks(
         raw_meta = _local_metadata(raw_meta, begin, end)
         meta = _local_metadata(meta, begin, end)
     if parallel and begin == end:
-        selected = torch.empty((0, topk), device=query.device, dtype=torch.int32)
+        selected = torch.empty((0, topk // 4), device=query.device, dtype=torch.int32)
     else:
         scores = index_scores(
             query,
@@ -182,6 +234,7 @@ def select_index_blocks(
             max_len=max_len,
             prefix=prefix,
             suffix=suffix,
+            compact=parallel,
         )
     if parallel:
         if end - begin < chunk:
@@ -191,4 +244,7 @@ def select_index_blocks(
                 value=max_len,
             )
         selected = group.all_gather(selected, dim=0)[:rows]
+        selected = expand_gathered(
+            selected, full_positions, full_meta, topk=topk, max_len=max_len
+        )
     return selected

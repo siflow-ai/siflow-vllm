@@ -179,3 +179,30 @@ def test_hybrid_moe_keeps_original_fp8_and_routes_to_native_kernels(tmp_path, re
             shared_experts_input=None,
         )
         torch.testing.assert_close(actual, expected, atol=0.0001, rtol=0.02)
+
+
+def test_normal_scale_fast_dequant_is_bitexact_and_guarded():
+    from vllm.models.iquest_m2.hybrid import _normal_scales, dequantize
+
+    payload = (
+        torch.arange(256, device="cuda", dtype=torch.uint8)[None]
+        .expand(237, -1)
+        .contiguous()
+    )
+    weight = payload.view(torch.float8_e4m3fn)
+    scales = (
+        torch.arange(10, 247, device="cuda", dtype=torch.uint8)[:, None]
+        .expand(-1, 8)
+        .contiguous()
+    )
+    assert _normal_scales(scales)
+    expected = dequantize(weight, scales)
+    actual = dequantize(weight, scales, normal_range=True)
+    finite = torch.isfinite(expected)
+    assert torch.equal(
+        actual.view(torch.int16)[finite], expected.view(torch.int16)[finite]
+    )
+    assert torch.equal(torch.isnan(actual), torch.isnan(expected))
+    for extreme in [0, 9, 247, 255]:
+        scales[0, 0] = extreme
+        assert not _normal_scales(scales)

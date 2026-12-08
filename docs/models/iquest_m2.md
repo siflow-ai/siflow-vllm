@@ -226,3 +226,25 @@ Compact query queues use a fixed tile vector and a GPU loop over actual request
 lengths. Request counts are runtime values. This avoids recompiling the queue
 builder as mixed-step chunk lengths shrink. Graph capture includes queue reset
 and rebuild so replay may change request boundaries.
+
+BF16 Raw Indexer cache uses its otherwise unused V region for completed pooled
+keys, at the first token of each four-token group. Raw K stays unchanged for
+causal partial groups. Only groups completed by the current queries are updated;
+physical page copies, prefix reuse and speculative rewrites carry or refresh the
+pooled state. This adds no KV allocation. The general pool builder remains the
+fallback for other cache formats and the independent test oracle.
+
+Large-query TP selection transports the 544 canonical block starts rather than
+2176 expanded token IDs. Each rank expands the gathered starts using the original
+positions, lengths and sentinel; selected token ordering is unchanged.
+
+Hybrid FP8 weight dequantization checks E8M0 scales once while loading. Exponents
+10 through 246 permit an exact normal-range FP32 multiplication before the BF16
+store. The general integer rounding path handles all other exponents, including
+BF16 subnormals and overflow. Tests cover every FP8 payload in both paths.
+
+Sparse graph decode uses online FP32 probabilities and FP32 PV accumulation,
+followed by the original FP32 external sink correction. It never casts P to
+BF16. Small batches split the selected keys to improve GPU occupancy. Component
+checks include an independent FP32 oracle, dynamic graph metadata and padded
+rows. TP8/MTP1 and TP8/MTP3 graph generation match the saved tiny-model baseline.
