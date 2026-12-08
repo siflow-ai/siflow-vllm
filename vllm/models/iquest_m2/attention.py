@@ -161,6 +161,26 @@ class M2AttentionImpl(TritonAttentionImpl):
                 sink=owner.sink_token,
                 window=owner.window,
             )
+        if (
+            graph_decode
+            and not owner.use_isa
+            and kv_cache.dtype == query.dtype == torch.bfloat16
+        ):
+            # Reuse the two-pass tiled kernel: globally normalized BF16 P,
+            # FP32 scores/LSE/PV, including learned zero-valued sink tokens.
+            return swa_prefill(
+                query,
+                kv_cache,
+                meta,
+                owner.positions,
+                output,
+                sink=owner.sink_token,
+                window=owner.window
+                if owner.window is not None
+                else owner.max_model_len,
+                block_query=16,
+                block_key=128,
+            )
         if graph_decode and owner.use_isa and kv_cache.dtype == torch.bfloat16:
             from .sparse_decode import sparse_decode
 

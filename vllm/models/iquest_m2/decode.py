@@ -972,8 +972,19 @@ def _swa_prefill(
         )
 
 
-def swa_prefill(query, cache, meta, positions, output, *, sink, window):
-    tile_req, tile_row = query_tiles(meta, query.shape[0], 32)
+def swa_prefill(
+    query,
+    cache,
+    meta,
+    positions,
+    output,
+    *,
+    sink,
+    window,
+    block_query=32,
+    block_key=64,
+):
+    tile_req, tile_row = query_tiles(meta, query.shape[0], block_query)
     _swa_prefill[(tile_req.shape[0], query.shape[1])](
         query,
         cache,
@@ -999,8 +1010,8 @@ def swa_prefill(query, cache, meta, positions, output, *, sink, window):
         cache.shape[1],
         sink.shape[0] if sink is not None else 0,
         window,
-        32,
-        64,
+        block_query,
+        block_key,
         max(16, triton.next_power_of_2(sink.shape[0])) if sink is not None else 16,
         num_warps=4,
         enable_fp_fusion=False,
