@@ -65,10 +65,8 @@ class M2OEEmbedding(nn.Module):
         if tuple(value.shape) != self.full_shape:
             raise ValueError(f"OE expected {self.full_shape}, got {tuple(value.shape)}")
         shard = value.narrow(0, self.first_row, self.weight.shape[0])
-        if shard.device.type == "cpu" and shard.dtype == self.weight.dtype:
-            self.weight = nn.Parameter(shard, requires_grad=False)
-        else:
-            self.weight.data.copy_(shard)
+        # Materialize our shard in CPU memory instead of retaining a lazy mmap.
+        self.weight.data.copy_(shard)
 
 
 class M2MLP(nn.Module):
@@ -365,6 +363,8 @@ class M2Model(nn.Module):
         cpu_ids = ids.cpu().long()
         cpu_lookback = lookback.cpu().long()
         destination.zero_()
+        segments, selected = [], []
+        offset = 0
         for request in range(len(starts) - 1):
             begin, end = starts[request : request + 2]
             if begin == end:
@@ -372,15 +372,21 @@ class M2Model(nn.Module):
             history = cpu_lookback[request].flip(0)
             history = history.masked_fill(history < 0, self.config.oe_pad_token_id)
             tokens = torch.cat((history, cpu_ids[begin:end]))
-            hashes = oe._ngram_tokens(tokens[None])[
-                0,
-                table.first_head : table.first_head + table.local_heads,
-                -(end - begin) :,
-            ]
+            segments.append(tokens)
+            selected.append(
+                torch.arange(offset + history.numel(), offset + tokens.numel())
+            )
+            offset += tokens.numel()
+        if segments:
+            # Each segment begins with a full lookback, so no emitted ngram
+            # reaches across a request boundary in the concatenated hash pass.
+            hashes = oe._ngram_tokens(torch.cat(segments)[None])[
+                0, table.first_head : table.first_head + table.local_heads
+            ].index_select(1, torch.cat(selected))
             values = nn.functional.embedding(
                 hashes.T - table.first_row, table.weight
             ).flatten(1)
-            destination[begin:end].copy_(values)
+            destination[: values.shape[0]].copy_(values)
         return destination
 
     def encode(self, encoded):

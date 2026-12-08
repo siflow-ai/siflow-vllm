@@ -19,6 +19,14 @@ class M2ModelState(DefaultModelState):
             dtype=vllm_config.model_config.dtype,
             device=device,
         )
+        self.oe_cpu_rows = torch.empty(
+            self.oe_rows.shape,
+            dtype=vllm_config.model_config.dtype,
+            device="cpu",
+            pin_memory=True,
+        )
+        self.oe_copy_done = torch.cuda.Event()
+        self.oe_copy_inflight = False
         depth = model.token_lookback_depth
         self.lookback = torch.full(
             (self.max_num_reqs, depth), -1, device=device, dtype=torch.int32
@@ -37,10 +45,16 @@ class M2ModelState(DefaultModelState):
             BLOCK_DEPTH=triton.next_power_of_2(self.lookback.shape[1]),
         )
         rows = self.oe_rows[: input_batch.num_tokens_after_padding]
+        cpu_rows = self.oe_cpu_rows[: input_batch.num_tokens_after_padding]
         starts = input_batch.query_start_loc.cpu().tolist()
+        if self.oe_copy_inflight:
+            self.oe_copy_done.synchronize()
         self.backbone.prepare_oe_rows(
-            input_batch.input_ids, starts, self.lookback, rows
+            input_batch.input_ids, starts, self.lookback, cpu_rows
         )
+        rows.copy_(cpu_rows, non_blocking=True)
+        self.oe_copy_done.record()
+        self.oe_copy_inflight = True
         result["oe_rows"] = rows
         return result
 
