@@ -424,7 +424,9 @@ def _index_scores_gemm(
 
 
 @triton.jit(do_not_specialize=["NREQ"])
-def _attention(
+def _attention_one(
+    ROW,
+    HEAD,
     Q,
     CACHE,
     SELECTED,
@@ -460,7 +462,7 @@ def _attention(
     BYTE_CACHE: tl.constexpr,
     HAS_SCALE: tl.constexpr,
 ):
-    row, head = tl.program_id(0) // HQ, tl.program_id(0) % HQ
+    row, head = ROW, HEAD
     req, active = _request_row(QSTART, row, NREQ, NR)
     length = tl.load(SEQ + req)
     pos = tl.load(POS + row)
@@ -557,6 +559,164 @@ def _attention(
         accumulator *= factor
     accumulator = tl.where(active & (denominator > 0), accumulator, 0)
     tl.store(OUT + row * HQ * D + head * D + dims, accumulator)
+
+
+@triton.jit(do_not_specialize=["NREQ"])
+def _attention(
+    Q,
+    CACHE,
+    SELECTED,
+    SINK,
+    POS,
+    QSTART,
+    SEQ,
+    TABLE,
+    OUT,
+    K_SCALE,
+    V_SCALE,
+    q_s0: tl.constexpr,
+    q_s1: tl.constexpr,
+    cache_sb: tl.constexpr,
+    cache_sh: tl.constexpr,
+    cache_sn: tl.constexpr,
+    table_s: tl.constexpr,
+    sink_s0: tl.constexpr,
+    sink_s1: tl.constexpr,
+    NREQ,
+    NR: tl.constexpr,
+    D: tl.constexpr,
+    HQ: tl.constexpr,
+    HKV: tl.constexpr,
+    PAGE: tl.constexpr,
+    TOPK: tl.constexpr,
+    WINDOW: tl.constexpr,
+    NSINK: tl.constexpr,
+    BSINK: tl.constexpr,
+    SPARSE: tl.constexpr,
+    B: tl.constexpr,
+    SCALE: tl.constexpr,
+    BYTE_CACHE: tl.constexpr,
+    HAS_SCALE: tl.constexpr,
+):
+    _attention_one(
+        tl.program_id(0) // HQ,
+        tl.program_id(0) % HQ,
+        Q,
+        CACHE,
+        SELECTED,
+        SINK,
+        POS,
+        QSTART,
+        SEQ,
+        TABLE,
+        OUT,
+        K_SCALE,
+        V_SCALE,
+        q_s0,
+        q_s1,
+        cache_sb,
+        cache_sh,
+        cache_sn,
+        table_s,
+        sink_s0,
+        sink_s1,
+        NREQ,
+        NR,
+        D,
+        HQ,
+        HKV,
+        PAGE,
+        TOPK,
+        WINDOW,
+        NSINK,
+        BSINK,
+        SPARSE,
+        B,
+        SCALE,
+        BYTE_CACHE,
+        HAS_SCALE,
+    )
+
+
+@triton.jit(do_not_specialize=["NREQ", "TOTAL"])
+def _guarded_attention(
+    Q,
+    CACHE,
+    SELECTED,
+    SINK,
+    POS,
+    QSTART,
+    SEQ,
+    TABLE,
+    OUT,
+    K_SCALE,
+    V_SCALE,
+    q_s0: tl.constexpr,
+    q_s1: tl.constexpr,
+    cache_sb: tl.constexpr,
+    cache_sh: tl.constexpr,
+    cache_sn: tl.constexpr,
+    table_s: tl.constexpr,
+    sink_s0: tl.constexpr,
+    sink_s1: tl.constexpr,
+    NREQ,
+    NR: tl.constexpr,
+    D: tl.constexpr,
+    HQ: tl.constexpr,
+    HKV: tl.constexpr,
+    PAGE: tl.constexpr,
+    TOPK: tl.constexpr,
+    WINDOW: tl.constexpr,
+    NSINK: tl.constexpr,
+    BSINK: tl.constexpr,
+    SPARSE: tl.constexpr,
+    B: tl.constexpr,
+    SCALE: tl.constexpr,
+    BYTE_CACHE: tl.constexpr,
+    HAS_SCALE: tl.constexpr,
+    GUARD,
+    TOTAL,
+):
+    if tl.load(GUARD) == 0:
+        for index in range(tl.program_id(0), TOTAL, tl.num_programs(0)):
+            _attention_one(
+                index // HQ,
+                index % HQ,
+                Q,
+                CACHE,
+                SELECTED,
+                SINK,
+                POS,
+                QSTART,
+                SEQ,
+                TABLE,
+                OUT,
+                K_SCALE,
+                V_SCALE,
+                q_s0,
+                q_s1,
+                cache_sb,
+                cache_sh,
+                cache_sn,
+                table_s,
+                sink_s0,
+                sink_s1,
+                NREQ,
+                NR,
+                D,
+                HQ,
+                HKV,
+                PAGE,
+                TOPK,
+                WINDOW,
+                NSINK,
+                BSINK,
+                SPARSE,
+                B,
+                SCALE,
+                BYTE_CACHE,
+                HAS_SCALE,
+            )
 
 
 def prepare_index_pool(raw_layer, meta, indexer, max_len, eps, positions=None):
@@ -862,10 +1022,15 @@ def attend(
     v_scale=None,
     block_tokens=32,
     num_warps=4,
+    guard=None,
 ):
     sparse = selected is not None
     dim = query.shape[2]
-    _attention[(query.shape[0] * query.shape[1],)](
+    total = query.shape[0] * query.shape[1]
+    kernel = _attention if guard is None else _guarded_attention
+    grid = total if guard is None else min(256, total)
+    guarded_args = {} if guard is None else {"GUARD": guard, "TOTAL": total}
+    kernel[(grid,)](
         query,
         cache,
         selected if sparse else query,
@@ -902,5 +1067,6 @@ def attend(
         k_scale is not None,
         num_warps=num_warps,
         enable_fp_fusion=False,
+        **guarded_args,
     )
     return output

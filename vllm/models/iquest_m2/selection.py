@@ -10,21 +10,20 @@ from vllm.triton_utils import tl, triton
 from .decode import _request_row, index_scores
 
 
-@triton.jit(do_not_specialize=["NREQ"])
+@triton.jit(do_not_specialize=["NREQ"], do_not_specialize_on_alignment=["POS"])
 def _fixed_scores(
     SCORES,
     POS,
     QSTART,
     N: tl.constexpr,
     NREQ,
-    NR: tl.constexpr,
     PREFIX: tl.constexpr,
     SUFFIX: tl.constexpr,
     B: tl.constexpr,
 ):
     row = tl.program_id(0)
     col = tl.program_id(1) * B + tl.arange(0, B)
-    _, active = _request_row(QSTART, row, NREQ, NR)
+    active = row < tl.load(QSTART + NREQ)
     last = tl.load(POS + row) // 4
     value = tl.load(SCORES + row * N + col, col < N, -float("inf"))
     required = ((col < PREFIX) | (col > last - SUFFIX)) & (col <= last)
@@ -33,7 +32,7 @@ def _fixed_scores(
     tl.store(SCORES + row * N + col, value, col < N)
 
 
-@triton.jit(do_not_specialize=["NREQ"])
+@triton.jit(do_not_specialize=["NREQ"], do_not_specialize_on_alignment=["POS"])
 def _sort_expand(
     VALUES,
     IDS,
@@ -88,7 +87,6 @@ def select_blocks(
         meta.query_start_loc,
         blocks,
         requests,
-        triton.next_power_of_2(requests),
         prefix,
         suffix,
         256,
@@ -127,7 +125,7 @@ def select_blocks(
 INDEXER_PARALLEL_MIN_TOKENS = 2048
 
 
-@triton.jit(do_not_specialize=["NREQ"])
+@triton.jit(do_not_specialize=["NREQ"], do_not_specialize_on_alignment=["POS"])
 def _expand_gathered(
     BASE,
     POS,

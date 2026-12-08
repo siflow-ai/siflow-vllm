@@ -123,6 +123,21 @@ class M2AttentionImpl(TritonAttentionImpl):
             and query.shape[-1] >= 64
             and supports_fp32_decode()
         ):
+            from .sparse_prefill import (
+                supports_tensor_core_prefill,
+                tensor_core_prefill,
+            )
+
+            if supports_tensor_core_prefill(query, kv_cache):
+                return tensor_core_prefill(
+                    query,
+                    kv_cache,
+                    meta,
+                    owner.positions,
+                    output,
+                    sink=owner.sink_token,
+                    selected=selected,
+                )
             return sparse_prefill(
                 query,
                 kv_cache,

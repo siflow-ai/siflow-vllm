@@ -256,3 +256,29 @@ retention are reused; the attention kernel's visibility rule is unchanged.
 Full Sparse, Raw Indexer and global MTP caches retain their complete history.
 TP8/MTP1 and MTP3 graph checks retain exact saved greedy outputs after enabling
 native SWA page retirement.
+
+Large BF16-KV Sparse prefills can use lossless probability triplets. The online
+FP32 exponentials are rescaled by `2**32` and represented by three BF16 terms;
+their sum retains every FP32 probability mantissa bit, including subnormals.
+Three BF16 MMA products accumulate in FP32, followed by FP32 normalization and
+the existing FP32 sink correction. Q/K/V rescaling also keeps MMA operands normal.
+There is no activation quantization or TF32 arithmetic in this path.
+
+A GPU bit-range check accepts Q/K magnitudes through `2**24` and V through
+`2**48`, keeping all scaled products finite. Extreme or non-finite inputs use
+the original FP32 kernel without host synchronization. The fallback reuses the
+same per-query implementation as regular paged attention. Normalization uses
+round-to-nearest FP32 division so tiny BF16 values remain representable.
+
+The measured H20 configuration uses 128 selected tokens per tile, four warps,
+three pipeline stages, and at least 256 query rows. At 16 requests with 32K
+history and 8192 queries, the guarded component takes 4.42 ms versus 7.75 ms for
+FlashInfer SIMT. This is a component measurement, not end-to-end throughput.
+Pre-store FP32 results are checked against an independent FP32 oracle; final
+BF16 rounding is checked separately. Representative exponents exhaust every
+FP32 mantissa, and out-of-domain fallback outputs match the legacy kernel.
+
+Selection kernels do not specialize on position-pointer alignment. TP row
+slicing can shift an int64 position pointer by eight bytes; this does not change
+its semantics. Request counts remain runtime values, and fixed-score masking
+uses the final query offset directly rather than finding an unused request ID.
