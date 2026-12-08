@@ -52,6 +52,31 @@ The H20 smoke test selected CUTLASS FP8 linears and Triton FP8 MoE. Router,
 latent projections, Indexer, OE, norms and residual streams retain their declared
 floating-point precision.
 
+## Native W8A16 MXFP8 checkpoint deployment
+
+The `261120_ss-mxfp8-main-projections` export uses native linear names, E4M3
+weights and uint8 E8M0 scales per 32 input elements. It leaves activations and
+KV in BF16, and excludes Indexer, latent/shared/sink projections and MTP.
+Its `quant_tool` metadata is not a vLLM quantization schema. A metadata-only
+checkpoint view can expose the same unchanged safetensors through ModelOpt's
+`quant_algo="MXFP8"` schema, preserving `exclude_modules`. The MTP adapter's
+renamed `layers.88.*` prefix must also be excluded from quantization.
+
+On H20, select `--quantization modelopt_mxfp8 --linear-backend marlin
+--moe-backend marlin`. Since this checkpoint's MTP experts remain BF16, set
+`"moe_backend":"triton"` inside `--speculative-config` alongside
+`"method":"mtp","num_speculative_tokens":1,"draft_sample_method":"greedy"`.
+This uses the existing Marlin W8A16 kernels, not online W8A8 requantization.
+
+R550 with the CUDA 12.9 wheels can reject PTX during weight preparation and
+runtime. The validated deployment loads NVIDIA's `cuda-compat-12-9` user-space
+libraries via a process-local `LD_LIBRARY_PATH`; the host driver is unchanged.
+No scale-conversion workaround is required with that runtime. See the
+[NVIDIA forward compatibility documentation](https://docs.nvidia.com/deploy/cuda-compatibility/latest/forward-compatibility.html).
+
+Deployment configuration and results are saved under
+`/volume/hisys-share/alan/codex/m2-vllm-cuda-mxfp8-mtp1-20261208/`.
+
 ## CUDA Graph and MTP
 
 `FULL_DECODE_ONLY` captures the complete decode/verification model forward.
