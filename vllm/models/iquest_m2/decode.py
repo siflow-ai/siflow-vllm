@@ -252,6 +252,55 @@ def _index_scores(
 
 
 @triton.jit
+def _build_query_tiles(
+    QSTART,
+    REQUEST,
+    ROW,
+    NREQ: tl.constexpr,
+    NR: tl.constexpr,
+    BQ: tl.constexpr,
+    BT: tl.constexpr,
+):
+    req = tl.program_id(0)
+    requests = tl.arange(0, NR)
+    starts = tl.load(QSTART + requests, requests < NREQ, 0)
+    ends = tl.load(QSTART + requests + 1, requests < NREQ, 0)
+    counts = tl.cdiv(ends - starts, BQ)
+    offset = tl.sum(tl.where(requests < req, counts, 0), 0)
+    begin = tl.load(QSTART + req)
+    end = tl.load(QSTART + req + 1)
+    tile = tl.arange(0, BT)
+    valid = tile * BQ < end - begin
+    tl.store(REQUEST + offset + tile, req, valid)
+    tl.store(ROW + offset + tile, begin + tile * BQ, valid)
+
+
+def query_tiles(meta, num_queries, block_size):
+    """Compact nonempty request tiles without synchronizing GPU metadata to CPU."""
+    queues = getattr(meta, "m2_query_tiles", None)
+    if queues is None:
+        queues = meta.m2_query_tiles = {}
+    if block_size not in queues:
+        requests = meta.query_start_loc.shape[0] - 1
+        capacity = triton.cdiv(num_queries, block_size) + requests
+        req = torch.full(
+            (capacity,), -1, dtype=torch.int32, device=meta.query_start_loc.device
+        )
+        row = torch.empty_like(req)
+        _build_query_tiles[(requests,)](
+            meta.query_start_loc,
+            req,
+            row,
+            requests,
+            triton.next_power_of_2(requests),
+            block_size,
+            triton.next_power_of_2(triton.cdiv(meta.max_query_len, block_size)),
+        )
+        queues[block_size] = req, row
+    return queues[block_size]
+
+
+@triton.jit
 def _index_scores_gemm(
     Q,
     W,
@@ -261,6 +310,8 @@ def _index_scores_gemm(
     INV_FREQ,
     POS,
     QSTART,
+    TILE_REQ,
+    TILE_ROW,
     SEQ,
     TABLE,
     OUT,
@@ -281,13 +332,12 @@ def _index_scores_gemm(
     BQ: tl.constexpr,
     BK: tl.constexpr,
 ):
-    req = tl.program_id(0)
-    begin = tl.load(QSTART + req)
-    end = tl.load(QSTART + req + 1)
-    first_row = begin + tl.program_id(1) * BQ
-    if first_row < end:
+    req = tl.load(TILE_REQ + tl.program_id(0))
+    if req >= 0:
+        end = tl.load(QSTART + req + 1)
+        first_row = tl.load(TILE_ROW + tl.program_id(0))
         row = first_row + tl.arange(0, BQ)
-        block = tl.program_id(2) * BK + tl.arange(0, BK)
+        block = tl.program_id(1) * BK + tl.arange(0, BK)
         dim = tl.arange(0, D)
         active = row < end
         pos = tl.load(POS + row, active, 0)
@@ -532,13 +582,8 @@ def index_scores(
     )
     cache = raw_layer.kv_cache
     if tensor_core and pooled is not None:
-        _index_scores_gemm[
-            (
-                meta.seq_lens.shape[0],
-                triton.cdiv(meta.max_query_len, 16),
-                triton.cdiv(blocks, 64),
-            )
-        ](
+        tile_req, tile_row = query_tiles(meta, query.shape[0], 16)
+        _index_scores_gemm[(tile_req.shape[0], triton.cdiv(blocks, 64))](
             query,
             weights,
             pooled,
@@ -547,6 +592,8 @@ def index_scores(
             indexer.rotary_emb.inv_freq,
             positions,
             meta.query_start_loc,
+            tile_req,
+            tile_row,
             meta.seq_lens,
             meta.block_table,
             scores,
@@ -614,6 +661,8 @@ def _swa_prefill(
     SINK,
     POS,
     QSTART,
+    TILE_REQ,
+    TILE_ROW,
     SEQ,
     TABLE,
     OUT,
@@ -635,11 +684,11 @@ def _swa_prefill(
     BK: tl.constexpr,
     BS: tl.constexpr,
 ):
-    req, tile, head = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    begin = tl.load(QSTART + req)
-    end = tl.load(QSTART + req + 1)
-    if tile * BQ < end - begin:
-        row = begin + tile * BQ + tl.arange(0, BQ)
+    req, head = tl.load(TILE_REQ + tl.program_id(0)), tl.program_id(1)
+    if req >= 0:
+        begin = tl.load(TILE_ROW + tl.program_id(0))
+        end = tl.load(QSTART + req + 1)
+        row = begin + tl.arange(0, BQ)
         validq = row < end
         pos = tl.load(POS + row, validq, 0)
         d = tl.arange(0, D)
@@ -648,7 +697,7 @@ def _swa_prefill(
             Q + row[:, None] * q_s0 + head * q_s1 + d[None, :], validq[:, None], 0
         )
         length = tl.load(SEQ + req)
-        first_pos = tl.load(POS + begin + tile * BQ)
+        first_pos = tl.load(POS + begin)
         first_k = tl.maximum(0, first_pos - WINDOW)
         last_k = tl.minimum(length, first_pos + BQ)
         maximum = tl.full((BQ,), -float("inf"), tl.float32)
@@ -731,14 +780,15 @@ def _swa_prefill(
 
 
 def swa_prefill(query, cache, meta, positions, output, *, sink, window):
-    _swa_prefill[
-        (meta.seq_lens.shape[0], triton.cdiv(meta.max_query_len, 32), query.shape[1])
-    ](
+    tile_req, tile_row = query_tiles(meta, query.shape[0], 32)
+    _swa_prefill[(tile_req.shape[0], query.shape[1])](
         query,
         cache,
         sink if sink is not None else query,
         positions,
         meta.query_start_loc,
+        tile_req,
+        tile_row,
         meta.seq_lens,
         meta.block_table,
         output,
