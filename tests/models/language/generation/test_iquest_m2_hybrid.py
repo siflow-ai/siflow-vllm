@@ -68,7 +68,13 @@ def test_hybrid_linear_preserves_both_native_backends(bias):
         torch.set_default_dtype(old_dtype)
     for rows in [16, 1024]:
         x = torch.randn(rows, 256, device="cuda", dtype=torch.bfloat16)
+        # The default path uses the exact expanded checkpoint weights even
+        # for decode. Explicitly exercise the retained Marlin fallback too.
+        expected_dense = torch.nn.functional.linear(x, weight, original_bias)
+        assert torch.equal(kernel.apply_weights(layer, x, layer.bias), expected_dense)
+        kernel.prefill_min_tokens = 1024
         actual = kernel.apply_weights(layer, x, layer.bias)
+        kernel.prefill_min_tokens = 0
         if rows < 1024:
             expected = MarlinMxfp8LinearKernel.apply_weights(
                 kernel, layer, x, layer.bias

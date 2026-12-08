@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Reuse Marlin for small batches and native BF16 GEMMs for large M2 batches."""
+"""Exact MXFP8 weight expansion with native CUDA dense and expert backends."""
 
 import torch
 import torch.nn.functional as F
@@ -95,7 +95,9 @@ def dequantize(weight, scales, normal_range=False):
 
 
 class M2HybridLinear(MarlinMxfp8LinearKernel):
-    prefill_min_tokens = 1024
+    # Native BF16 GEMMs also beat Marlin at decode sizes on H20. Expand the
+    # small dense projections once; expert matrices retain their hybrid path.
+    prefill_min_tokens = 0
 
     def process_weights_after_loading(self, layer):
         n, k = layer.weight.shape
@@ -106,6 +108,11 @@ class M2HybridLinear(MarlinMxfp8LinearKernel):
             persistent=False,
         )
         layer.m2_normal_scales = _normal_scales(layer.m2_raw_scale)
+        layer.register_buffer(
+            "m2_dense_weight",
+            dequantize(layer.m2_raw_weight, layer.m2_raw_scale, layer.m2_normal_scales),
+            persistent=False,
+        )
         if getattr(layer, "bias", None) is not None:
             layer.register_buffer("m2_raw_bias", layer.bias.detach(), persistent=False)
         super().process_weights_after_loading(layer)
@@ -113,10 +120,9 @@ class M2HybridLinear(MarlinMxfp8LinearKernel):
     def apply_weights(self, layer, x, bias=None):
         if x.numel() // x.shape[-1] < self.prefill_min_tokens:
             return super().apply_weights(layer, x, bias)
-        weight = dequantize(
-            layer.m2_raw_weight, layer.m2_raw_scale, layer.m2_normal_scales
+        return F.linear(
+            x, layer.m2_dense_weight, layer.m2_raw_bias if bias is not None else None
         )
-        return F.linear(x, weight, layer.m2_raw_bias if bias is not None else None)
 
 
 class M2HybridMoE(ModelOptMxFp8FusedMoE):
