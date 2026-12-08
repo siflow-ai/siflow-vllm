@@ -71,6 +71,7 @@ logger = init_logger(__name__)
 
 _TEXT_GENERATION_MODELS = {
     "M2ForCausalLM": ("vllm.models.iquest_m2", "M2ForCausalLM"),
+    "M2MTP": ("vllm.models.iquest_m2.mtp", "M2MTP"),
     # [Decoder-only]
     "AfmoeForCausalLM": ("afmoe", "AfmoeForCausalLM"),
     "ApertusForCausalLM": ("apertus", "ApertusForCausalLM"),

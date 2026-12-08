@@ -12,7 +12,9 @@ parallelism, expert parallelism through `FusedMoEFactory`, latent routed experts
 shared experts, SiTUGLU, selected-logit-plus-sink routing, cross-layer IndexCache,
 and the long residual shortcut. OE tables are sharded by complete hash heads on
 CPU, with only lookup results gathered on TP. The native V2 model-state hook
-supplies token history for OE after chunk boundaries and prefix-cache hits.
+supplies token history and prepares OE rows before model execution, including
+chunk boundaries, accepted MTP prefixes and prefix-cache hits. The GPU row buffer
+has a stable address for graph replay.
 
 Input/post-attention RMSNorm honor `rmsnorm_keep_fp32`; main Q/K RoPE runs before
 the final BF16 cast. The adapter does not introduce a Q/K clamp merely because
@@ -32,13 +34,16 @@ export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export VLLM_ALLREDUCE_USE_FLASHINFER=0
 export VLLM_ALLREDUCE_USE_SYMM_MEM=0
+export VLLM_USE_FLASHINFER_SAMPLER=0
 
 vllm serve /volume/hisys-share/models/261120_ss \
   --served-model-name m2 \
-  --trust-remote-code --dtype bfloat16 --enforce-eager \
+  --trust-remote-code --dtype bfloat16 \
   --tensor-parallel-size 8 --enable-expert-parallel \
-  --max-model-len 4096 --max-num-batched-tokens 128 --max-num-seqs 4 \
-  --gpu-memory-utilization 0.85
+  --max-model-len 131072 --max-num-batched-tokens 128 --max-num-seqs 4 \
+  --gpu-memory-utilization 0.85 \
+  --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,16]}' \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3,"draft_sample_method":"greedy"}'
 ```
 
 For native FP8 W8A8 from BF16 weights, add `--quantization fp8_per_tensor`.
@@ -47,15 +52,40 @@ The H20 smoke test selected CUTLASS FP8 linears and Triton FP8 MoE. Router,
 latent projections, Indexer, OE, norms and residual streams retain their declared
 floating-point precision.
 
+## CUDA Graph and MTP
+
+`FULL_DECODE_ONLY` captures the complete decode/verification model forward.
+Prefill stays eager. Decode uses paged Triton kernels: FP32 QK, softmax, and PV
+accumulation; SWA rounds probabilities to BF16 before PV, while Sparse preserves
+the exported FP32 PV and external sink correction. Indexer mean keys retain the
+BF16 mean rounding, FP32 variance reduction, BF16 reciprocal/product
+rounding, and BF16 indexer RoPE with FP32 phase arithmetic.
+Invalid future pool tiles write only `-inf`, so a large configured context does
+not require normalizing nonexistent keys. The checkpoint's canonical top-k
+selection remains in use. CPU metadata reads are confined to eager prefill and
+the model-state OE preprocessing.
+
+MTP uses vLLM's native serial proposer/verifier. The checkpoint has one learned
+predictor, reused for multiple steps. `num_speculative_tokens` controls the
+number of steps; top1 uses `draft_sample_method="greedy"`. Validated cases cover
+1/3/5 steps, rejection and full-acceptance paths, prefix reuse, TP8/EP8, and
+actual `FULL` runtime selections. Target sampling parameters remain client
+controlled. The predictor preserves the Ascend adapter's normalized feedback
+contract. These functional tests do not establish AIME accuracy or MTP quality.
+
+For four concurrent requests, capture sizes must cover both the one-token draft
+decode and `(steps + 1)` target verification batches. The example uses three
+steps. For five steps, use `[1,2,4,6,12,24]`. To disable both features, omit the
+speculative config and use `--enforce-eager`.
+
 ## Current limits
 
-This first implementation prioritizes numerical bring-up. Attention uses
-scheduler-owned paged KV and the HF ISA oracle, with bounded query tiles. It
-requires eager mode and V2 model runner; MTP, graphs, PP and context parallelism
-are explicitly rejected. Full-history raw Indexer keys and full-history main
-KV are retained in this initial reference backend, including SWA layers; its
-memory and performance do not represent the optimized Ascend short-tail/pool
-implementation. PD transfer and production performance are not validated.
+Prefill still uses scheduler-owned paged KV and the HF ISA oracle, with bounded
+query tiles. Full-history raw Indexer keys and full-history main KV are retained,
+including SWA layers; memory and performance do not represent the optimized
+Ascend short-tail/pool implementation. PP, PCP and DCP require size one. Graph
+validation currently targets BF16 weights and BF16 KV. PD transfer, production
+performance and long-form model accuracy are not validated.
 
 FP8 weights and FP8 KV are separate settings. Ascend `fa_v` calibration must be explicitly converted
 before using CUDA FP8 KV; the loader refuses to silently discard that scale.
@@ -63,7 +93,10 @@ before using CUDA FP8 KV; the loader refuses to silently discard that scale.
 ## Tests
 
 `tests/models/language/generation/test_iquest_m2.py` checks norm precision,
-router sink semantics, the inclusive SWA boundary, multiple sink keys, and sink normalization. Integration artifacts for the
+router sink semantics, the inclusive SWA boundary, multiple sink keys, and sink normalization.
+`test_iquest_m2_decode.py` additionally checks MTP configuration, capture/replay
+with changing GPU metadata, partial four-token pools, strided Indexer heads,
+and a 128K configured capacity over a short prefix. Integration artifacts for the
 private checkpoint are under:
 
-`/volume/hisys-share/alan/codex/m2-vllm-cuda-20261208/`
+`/volume/hisys-share/alan/codex/m2-vllm-cuda-graph-mtp-20261208/`

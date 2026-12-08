@@ -15,7 +15,6 @@ from torch import nn
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
 from vllm.distributed import get_tp_group
-from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.activation import SiluAndMul, SituAndMul
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
@@ -32,6 +31,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.v1.attention.backend import max_decode_query_len
 
 from .attention import M2AttentionBackend
 from .ops import M2RMSNorm, apply_rope, m2_router
@@ -244,6 +244,7 @@ class M2Attention(nn.Module):
 
     def forward(self, x, positions, selections):
         self.selections = selections
+        self.positions = positions
         dtype = self.q_norm.weight.dtype
         x = x.to(dtype)
         if self.use_isa and self.targets:
@@ -268,9 +269,20 @@ class M2Attention(nn.Module):
 
 
 class M2DecoderLayer(nn.Module):
-    def __init__(self, config, hf, index, targets, cache_config, prefix, quant_config):
+    def __init__(
+        self,
+        config,
+        hf,
+        index,
+        targets,
+        cache_config,
+        prefix,
+        quant_config,
+        *,
+        mtp=False,
+    ):
         super().__init__()
-        self.first = index == 0
+        self.first = index == 0 and not mtp
         self.self_attn = M2Attention(
             config,
             hf,
@@ -294,7 +306,7 @@ class M2DecoderLayer(nn.Module):
         )
         self.mlp = (
             M2MoE(config, f"{prefix}.mlp", quant_config)
-            if config.moe_layer_pattern[index]
+            if mtp or config.moe_layer_pattern[index]
             else M2MLP(config, config.intermediate_size, f"{prefix}.mlp", quant_config)
         )
         self.attn_scale = (
@@ -347,55 +359,44 @@ class M2Model(nn.Module):
             )
             for i in range(config.num_hidden_layers)
         )
+        for layer in self.layers:
+            layer.self_attn.max_model_len = vllm_config.model_config.max_model_len
+            layer.self_attn.max_decode_query_len = max_decode_query_len(vllm_config)
         self.norm = M2RMSNorm(config.hidden_size, config.rms_norm_eps)
 
-    def encode(self, ids, lookback):
+    def prepare_oe_rows(self, ids, starts, lookback, destination):
         oe = self.over_encoding
         table = oe.embedding
-        metadata = get_forward_context().attn_metadata
-        if metadata is None:
-            return torch.zeros(
-                ids.shape[0],
-                self.config.hidden_size,
-                dtype=oe.proj.weight.dtype,
-                device=ids.device,
-            )
-        meta = metadata[self.layers[0].self_attn.attn.layer_name]
-        starts = meta.query_start_loc.tolist()
-        chunks = []
+        cpu_ids = ids.cpu().long()
+        cpu_lookback = lookback.cpu().long()
+        destination.zero_()
         for request in range(len(starts) - 1):
             begin, end = starts[request : request + 2]
             if begin == end:
                 continue
-            history = lookback[request].flip(0).cpu().long()
+            history = cpu_lookback[request].flip(0)
             history = history.masked_fill(history < 0, self.config.oe_pad_token_id)
-            tokens = torch.cat((history, ids[begin:end].cpu().long()))
+            tokens = torch.cat((history, cpu_ids[begin:end]))
             hashes = oe._ngram_tokens(tokens[None])[
                 0,
                 table.first_head : table.first_head + table.local_heads,
                 -(end - begin) :,
             ]
-            rows = nn.functional.embedding(
+            values = nn.functional.embedding(
                 hashes.T - table.first_row, table.weight
             ).flatten(1)
-            chunks.append(rows)
-        encoded = torch.zeros(
-            ids.shape[0],
-            table.local_heads * table.weight.shape[1],
-            dtype=table.weight.dtype,
-            device=ids.device,
-        )
-        if chunks:
-            values = torch.cat(chunks).to(ids.device)
-            encoded[: values.shape[0]].copy_(values)
+            destination[begin:end].copy_(values)
+        return destination
+
+    def encode(self, encoded):
+        oe = self.over_encoding
+        table = oe.embedding
         if table.group.world_size > 1:
             encoded = table.group.all_gather(encoded, dim=-1)
         return oe.proj(encoded)
 
-    def forward(self, ids, positions, lookback):
-        x = (
-            (self.embed_tokens(ids) + self.encode(ids, lookback)) / math.sqrt(2)
-        ).float()
+    def forward(self, ids, positions, oe_rows):
+        x = ((self.embed_tokens(ids) + self.encode(oe_rows)) / math.sqrt(2)).float()
         selections, shortcut = {}, None
         source, target = self.config.shortcut_pairs
         for number, layer in enumerate(self.layers, 1):
@@ -426,12 +427,8 @@ class M2ForCausalLM(nn.Module):
             raise ValueError(
                 "M2 needs --trust-remote-code for checkpoint-owned OE/ISA semantics"
             )
-        if not mc.enforce_eager:
-            raise ValueError("M2 CUDA bring-up currently requires --enforce-eager")
         if vllm_config.parallel_config.pipeline_parallel_size != 1:
             raise ValueError("M2 CUDA bring-up currently supports PP=1")
-        if vllm_config.speculative_config is not None:
-            raise ValueError("M2 CUDA MTP has not been validated yet")
         pc = vllm_config.parallel_config
         if (
             pc.decode_context_parallel_size != 1
@@ -440,8 +437,20 @@ class M2ForCausalLM(nn.Module):
             raise ValueError("M2 CUDA bring-up currently requires PCP=DCP=1")
         if not config.oe_enable or not config.reordered_norm or not config.qk_layernorm:
             raise ValueError("Expected the 261120_ss M2 architecture")
-        if config.isa_indexer_block_pool != "mean" or config.isa_indexer_per_group_topk:
-            raise ValueError("Expected shared-selection, mean-pooled M2 ISA")
+        if (
+            config.isa_indexer_block_pool != "mean"
+            or config.isa_indexer_per_group_topk
+            or config.isa_indexer_block_size != 4
+            or not config.isa_indexer_qk_norm
+        ):
+            raise ValueError(
+                "Expected shared-selection, four-token mean-pooled normalized M2 ISA"
+            )
+        if not mc.enforce_eager and vllm_config.cache_config.cache_dtype not in (
+            "auto",
+            "bfloat16",
+        ):
+            raise ValueError("M2 CUDA Graph currently requires BF16 KV")
         hf_cls = get_class_from_dynamic_module(
             "modeling_m2.M2ForCausalLM", mc.model, revision=mc.revision
         )
@@ -472,17 +481,12 @@ class M2ForCausalLM(nn.Module):
         positions,
         intermediate_tensors=None,
         inputs_embeds=None,
-        lookback_token_ids=None,
+        oe_rows=None,
         **kwargs,
     ):
-        if (
-            lookback_token_ids is None
-            and get_forward_context().attn_metadata is not None
-        ):
-            raise ValueError(
-                "M2 OE requires VLLM_USE_V2_MODEL_RUNNER=1 token-history inputs"
-            )
-        return self.model(input_ids, positions, lookback_token_ids)
+        if oe_rows is None:
+            raise ValueError("M2 requires V2 model-state OE inputs")
+        return self.model(input_ids, positions, oe_rows)
 
     def compute_logits(self, hidden_states):
         return self.logits_processor(self.lm_head, hidden_states)

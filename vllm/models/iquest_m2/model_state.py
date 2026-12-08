@@ -11,6 +11,14 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 class M2ModelState(DefaultModelState):
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
+        self.backbone = model.model
+        table = self.backbone.over_encoding.embedding
+        self.oe_rows = torch.zeros(
+            self.max_num_tokens,
+            table.local_heads * table.weight.shape[1],
+            dtype=vllm_config.model_config.dtype,
+            device=device,
+        )
         depth = model.token_lookback_depth
         self.lookback = torch.full(
             (self.max_num_reqs, depth), -1, device=device, dtype=torch.int32
@@ -28,11 +36,17 @@ class M2ModelState(DefaultModelState):
             DEPTH=self.lookback.shape[1],
             BLOCK_DEPTH=triton.next_power_of_2(self.lookback.shape[1]),
         )
-        result["lookback_token_ids"] = self.lookback
+        rows = self.oe_rows[: input_batch.num_tokens_after_padding]
+        starts = input_batch.query_start_loc.cpu().tolist()
+        self.backbone.prepare_oe_rows(
+            input_batch.input_ids, starts, self.lookback, rows
+        )
+        result["oe_rows"] = rows
         return result
 
     def prepare_dummy_inputs(self, num_reqs, num_tokens):
         result = super().prepare_dummy_inputs(num_reqs, num_tokens)
         self.lookback.fill_(-1)
-        result["lookback_token_ids"] = self.lookback
+        self.oe_rows.zero_()
+        result["oe_rows"] = self.oe_rows[:num_tokens]
         return result

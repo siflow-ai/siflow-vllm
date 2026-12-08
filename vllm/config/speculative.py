@@ -55,6 +55,7 @@ MTPModelTypes = Literal[
     "minimax_m3_mtp",
     "bailing_hybrid_mtp",
     "mtp",
+    "m2_mtp",
     "kimi_k3_mtp",
     "pangu_ultra_moe_mtp",
     "step3p5_mtp",
@@ -660,6 +661,14 @@ class SpeculativeConfig:
     @staticmethod
     def hf_config_override(hf_config: PreTrainedConfig) -> PreTrainedConfig:
         initial_architecture = hf_config.architectures[0]
+        if hf_config.model_type == "m2":
+            n_predict = getattr(hf_config, "mtp_num_layers", 0)
+            if n_predict != 1:
+                raise ValueError(
+                    "M2 MTP currently requires one checkpoint predictor layer"
+                )
+            hf_config.model_type = "m2_mtp"
+            hf_config.update({"n_predict": n_predict, "architectures": ["M2MTP"]})
         use_v32_mtp = hf_config.model_type in ("deepseek_v32", "glm_moe_dsa")
         if hf_config.model_type == "dots3_note":
             n_predict = getattr(hf_config, "num_nextn_predict_layers", 1)

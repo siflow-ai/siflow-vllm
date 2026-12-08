@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Paged reference backend for CUDA bring-up, with scheduler-owned KV state.
 
-This intentionally uses the checkpoint's ISA oracle before CUDA specialization.
-It supports eager execution only; it must never silently enter graph capture.
+Prefill uses the checkpoint's ISA oracle. Uniform decode/verification batches
+use capture-safe kernels with the same precision contract.
 """
 
 import torch
@@ -20,7 +20,7 @@ from .ops import attention_reference
 
 
 class M2MetadataBuilder(TritonAttentionMetadataBuilder):
-    _cudagraph_support = AttentionCGSupport.NEVER
+    _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
 
 
 def gather_cache(layer, cache, meta, request, length):
@@ -66,6 +66,55 @@ class M2AttentionImpl(TritonAttentionImpl):
         if owner.raw_cache_only:
             return output
         meta = attn_metadata
+        if (
+            meta.max_query_len <= owner.max_decode_query_len
+            and kv_cache.dtype == torch.bfloat16
+        ):
+            from .decode import attend, index_scores
+
+            if owner.use_isa and owner.targets:
+                raw_meta = get_forward_context().attn_metadata[
+                    owner.index_cache.layer_name
+                ]
+                idx_q, idx_w = owner.projected
+                width = len(owner.targets)
+                for slot, target in enumerate(owner.targets):
+                    branch_q = idx_q.chunk(width, dim=-2)[slot]
+                    branch_w = idx_w.chunk(width, dim=-1)[slot]
+                    if owner.indexer.head_aggregation == "weighted_sum":
+                        branch_w = branch_w * width**0.5
+                    scores = index_scores(
+                        branch_q,
+                        branch_w,
+                        owner.index_cache,
+                        raw_meta,
+                        owner.positions,
+                        owner.indexer,
+                        owner.max_model_len,
+                        owner.config.rms_norm_eps,
+                    )
+                    selected, valid = owner.isa.select_block_scores(
+                        scores,
+                        owner.positions,
+                        topk=owner.config.isa_indexer_topk,
+                        token_length=owner.max_model_len,
+                        block_size=owner.config.isa_indexer_block_size,
+                        fixed_prefix_blocks=owner.config.isa_indexer_fixed_prefix_blocks,
+                        fixed_suffix_blocks=owner.config.isa_indexer_fixed_suffix_blocks,
+                    )
+                    owner.selections[target] = selected.contiguous()
+            return attend(
+                query,
+                kv_cache,
+                meta,
+                owner.positions,
+                output,
+                sink=owner.sink_token,
+                window=owner.window,
+                selected=owner.selections[owner.index] if owner.use_isa else None,
+            )
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("M2 prefill reference must run outside CUDA Graph")
         starts, lengths = meta.query_start_loc.tolist(), meta.seq_lens.tolist()
         for request, length in enumerate(lengths):
             begin, end = starts[request : request + 2]
