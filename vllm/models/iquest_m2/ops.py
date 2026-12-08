@@ -46,26 +46,17 @@ def m2_router(hidden_states, gating_output, topk, renormalize):
     return probabilities[..., :-1].contiguous(), indices.to(torch.int32)
 
 
-def attention_reference(
-    q, k, v, *, positions, scale, sink=None, window=None, selected=None, valid=None
-):
+def attention_reference(q, k, v, *, positions, scale, sink=None, window=None):
     """GQA reference; probabilities round to V dtype before PV, as in HF."""
     groups = q.shape[1] // k.shape[1]
     k = k.repeat_interleave(groups, 1)
     v = v.repeat_interleave(groups, 1)
-    if selected is None:
-        scores = torch.einsum("qhd,khd->qhk", q.float(), k.float()) * scale
-        distances = positions[:, None] - torch.arange(k.shape[0], device=q.device)
-        mask = distances >= 0
-        if window is not None:
-            mask &= distances <= window
-        scores = scores.masked_fill(~mask[:, None], -torch.inf)
-        values = v
-    else:
-        ids = selected.long().clamp(0, k.shape[0] - 1)
-        keys, values = k[ids], v[ids]
-        scores = torch.einsum("qhd,qkhd->qhk", q.float(), keys.float()) * scale
-        scores = scores.masked_fill(~valid[:, None], -torch.inf)
+    scores = torch.einsum("qhd,khd->qhk", q.float(), k.float()) * scale
+    distances = positions[:, None] - torch.arange(k.shape[0], device=q.device)
+    mask = distances >= 0
+    if window is not None:
+        mask &= distances <= window
+    scores = scores.masked_fill(~mask[:, None], -torch.inf)
     if sink is not None:
         sink = sink.repeat_interleave(groups, 1)
         sink_scores = torch.einsum("qhd,nhd->qhn", q.float(), sink.float()) * scale
@@ -75,6 +66,4 @@ def attention_reference(
     else:
         probabilities = scores.softmax(-1)
     probabilities = probabilities.nan_to_num().to(v.dtype)
-    if selected is None:
-        return torch.einsum("qhk,khd->qhd", probabilities, values)
-    return torch.einsum("qhk,qkhd->qhd", probabilities, values)
+    return torch.einsum("qhk,khd->qhd", probabilities, v)

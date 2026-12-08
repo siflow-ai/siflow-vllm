@@ -418,6 +418,10 @@ class M2ForCausalLM(nn.Module):
         super().__init__()
         mc = vllm_config.model_config
         config = mc.hf_config
+        if mc.dtype != torch.bfloat16:
+            raise ValueError(
+                "M2 CUDA requires BF16 activations, including with FP8 weights"
+            )
         if not mc.trust_remote_code:
             raise ValueError(
                 "M2 needs --trust-remote-code for checkpoint-owned OE/ISA semantics"
