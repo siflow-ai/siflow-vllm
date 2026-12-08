@@ -204,3 +204,25 @@ Current artifacts and intermediate results are in:
 `/volume/hisys-share/alan/codex/m2-cuda-throughput-300-20261209/`.
 A short-output warmup or a component microbenchmark does not establish the
 32-request, 32K-input/1K-output overall throughput target.
+
+
+For single-node TP, eager Indexer batches of at least 2048 query rows are
+partitioned by row. Each query still computes all its Indexer heads, including
+its causal partial pool; selected token IDs are all-gathered in original row
+order. Small batches and graph decode retain the replicated path. Empty rank
+contributions are padded without launching a zero-row Top-K kernel.
+
+The same measured 2048-row threshold partitions the replicated MoE gate,
+latent input projection and latent output projection. Native all-gathers restore
+full tensors before expert routing and after the output projection. FP32 gate
+GEMMs, BF16 latent GEMMs, expert placement, expert kernels, shared-expert TP and
+checkpoint mappings remain unchanged. This is local row partitioning of dense
+projections; it does not enable the DP-oriented sequence-parallel MoE dispatcher.
+FP32 accumulation order can differ with GEMM batch shape: tests record numerical
+error and routing agreement, in addition to TP8/MTP graph generation checks.
+The optimization is conservatively disabled across nodes.
+
+Compact query queues use a fixed tile vector and a GPU loop over actual request
+lengths. Request counts are runtime values. This avoids recompiling the queue
+builder as mixed-step chunk lengths shrink. Graph capture includes queue reset
+and rebuild so replay may change request boundaries.

@@ -252,12 +252,12 @@ def _index_scores(
         tl.store(OUT + row * NBLOCK + blocks, -float("inf"), blocks < NBLOCK)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["NREQ"])
 def _build_query_tiles(
     QSTART,
     REQUEST,
     ROW,
-    NREQ: tl.constexpr,
+    NREQ,
     NR: tl.constexpr,
     BQ: tl.constexpr,
     BT: tl.constexpr,
@@ -270,10 +270,12 @@ def _build_query_tiles(
     offset = tl.sum(tl.where(requests < req, counts, 0), 0)
     begin = tl.load(QSTART + req)
     end = tl.load(QSTART + req + 1)
-    tile = tl.arange(0, BT)
-    valid = tile * BQ < end - begin
-    tl.store(REQUEST + offset + tile, req, valid)
-    tl.store(ROW + offset + tile, begin + tile * BQ, valid)
+    lane = tl.arange(0, BT)
+    for chunk in range(tl.cdiv(end - begin, BT * BQ)):
+        tile = chunk * BT + lane
+        valid = tile * BQ < end - begin
+        tl.store(REQUEST + offset + tile, req, valid)
+        tl.store(ROW + offset + tile, begin + tile * BQ, valid)
 
 
 def query_tiles(meta, num_queries, block_size):
@@ -285,8 +287,8 @@ def query_tiles(meta, num_queries, block_size):
     created = block_size not in queues
     if created:
         capacity = triton.cdiv(num_queries, block_size) + requests
-        req = torch.full(
-            (capacity,), -1, dtype=torch.int32, device=meta.query_start_loc.device
+        req = torch.empty(
+            (capacity,), dtype=torch.int32, device=meta.query_start_loc.device
         )
         row = torch.empty_like(req)
         queues[block_size] = req, row
@@ -302,7 +304,7 @@ def query_tiles(meta, num_queries, block_size):
             requests,
             triton.next_power_of_2(requests),
             block_size,
-            triton.next_power_of_2(triton.cdiv(meta.max_query_len, block_size)),
+            128,
         )
     return queues[block_size]
 

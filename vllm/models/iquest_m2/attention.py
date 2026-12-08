@@ -13,10 +13,10 @@ from vllm.v1.attention.backends.triton_attn import (
     TritonAttentionMetadataBuilder,
 )
 
-from .decode import attend, index_scores, prepare_index_pool, swa_prefill
+from .decode import attend, prepare_index_pool, swa_prefill
 from .flashinfer import prefill
 from .flashinfer_sparse import sparse_prefill, supports_fp32_decode
-from .selection import select_blocks
+from .selection import select_index_blocks
 
 
 class M2MetadataBuilder(TritonAttentionMetadataBuilder):
@@ -71,29 +71,24 @@ class M2AttentionImpl(TritonAttentionImpl):
             for slot, target in enumerate(owner.targets):
                 branch_q = idx_q.chunk(width, dim=-2)[slot]
                 branch_w = idx_w.chunk(width, dim=-1)[slot]
-                scores = index_scores(
+                selected = select_index_blocks(
                     branch_q,
                     branch_w,
                     owner.index_cache,
                     raw_meta,
+                    meta,
                     owner.positions,
                     owner.indexer,
                     max_len,
                     owner.config.rms_norm_eps,
-                    pooled=pooled,
-                    tensor_core=True,
+                    pooled,
+                    topk=owner.config.isa_indexer_topk,
+                    prefix=owner.config.isa_indexer_fixed_prefix_blocks,
+                    suffix=owner.config.isa_indexer_fixed_suffix_blocks,
                     weight_scale=width**0.5
                     if owner.indexer.head_aggregation == "weighted_sum"
                     else 1.0,
-                )
-                selected, _ = select_blocks(
-                    scores,
-                    owner.positions,
-                    meta,
-                    topk=owner.config.isa_indexer_topk,
-                    max_len=max_len,
-                    prefix=owner.config.isa_indexer_fixed_prefix_blocks,
-                    suffix=owner.config.isa_indexer_fixed_suffix_blocks,
+                    group=owner.index_row_group if not graph_decode else None,
                 )
                 owner.selections[target] = selected
         # Each target consumes its selection once. Release it after launch

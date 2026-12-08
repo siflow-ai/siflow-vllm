@@ -15,6 +15,7 @@ from torch import nn
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
 from vllm.distributed import get_tp_group
+from vllm.distributed.parallel_state import get_node_count
 from vllm.model_executor.layers.activation import SiluAndMul, SituAndMul
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
@@ -29,13 +30,18 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.models.utils import maybe_prefix
+from vllm.model_executor.models.utils import maybe_prefix, sequence_parallel_chunk
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.v1.attention.backend import max_decode_query_len
 
 from .attention import M2AttentionBackend
 from .indexer import M2Indexer
 from .ops import M2RMSNorm, apply_rope, m2_router
+
+
+def _single_node_tp_group():
+    group = get_tp_group()
+    return group if group.world_size > 1 and get_node_count() == 1 else None
 
 
 class M2OEEmbedding(nn.Module):
@@ -99,6 +105,8 @@ class M2MLP(nn.Module):
 
 
 class M2MoE(nn.Module):
+    parallel_min_tokens = 2048
+
     def __init__(self, config, prefix, quant_config):
         super().__init__()
         if config.moe_sink_expert_gate_value is None:
@@ -140,15 +148,31 @@ class M2MoE(nn.Module):
             quant_config,
         )
         self.shared_scale = config.moe_sink_expert_gate_value
+        self.row_group = _single_node_tp_group()
 
     def forward(self, x):
+        rows = x.shape[0]
+        parallel = self.row_group is not None and rows >= self.parallel_min_tokens
+        local = sequence_parallel_chunk(x) if parallel else x
+        router_input = local.float()
         logits = torch.cat(
-            (self.gate(x.float()), nn.functional.linear(x.float(), self.sink_gate)), -1
+            (
+                self.gate(router_input),
+                nn.functional.linear(router_input, self.sink_gate),
+            ),
+            -1,
         )
-        routed = self.experts(
-            hidden_states=self.fc1_latent_proj(x), router_logits=logits
-        )
-        return self.fc2_latent_proj(routed) + self.shared(x) * self.shared_scale
+        latent = self.fc1_latent_proj(local)
+        if parallel:
+            logits = self.row_group.all_gather(logits, dim=0)[:rows]
+            latent = self.row_group.all_gather(latent, dim=0)[:rows]
+        routed = self.experts(hidden_states=latent, router_logits=logits)
+        if parallel:
+            routed = sequence_parallel_chunk(routed)
+        projected = self.fc2_latent_proj(routed)
+        if parallel:
+            projected = self.row_group.all_gather(projected, dim=0)[:rows]
+        return projected + self.shared(x) * self.shared_scale
 
 
 class M2Attention(nn.Module):
@@ -158,6 +182,7 @@ class M2Attention(nn.Module):
         self.raw_cache_only = False
         self.use_isa = bool(config.isa and config.isa_layer_pattern[index])
         group = get_tp_group()
+        self.index_row_group = _single_node_tp_group()
         tp, kv, dim = group.world_size, config.num_key_value_heads, config.head_dim
         if config.num_attention_heads % tp or max(tp, kv) % min(tp, kv):
             raise ValueError("Incompatible M2 attention head counts and TP size")

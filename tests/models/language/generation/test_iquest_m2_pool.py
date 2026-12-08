@@ -168,3 +168,69 @@ def test_pooled_graph_changes_request_boundaries_and_partial_groups():
         assert torch.equal(
             out[:n].topk(8).indices.sort().values, ref[:n].topk(8).indices.sort().values
         )
+
+
+@pytest.mark.parametrize("block_size", [16, 32])
+@pytest.mark.parametrize(
+    "counts", [[32740, 1, 3, 24], [1, 32767], [32768], [0, 2, 0, 30], [0, 0]]
+)
+def test_query_tile_queue_handles_long_and_empty_requests(block_size, counts):
+    from vllm.models.iquest_m2.decode import query_tiles
+
+    starts = [0]
+    expected = []
+    for req, count in enumerate(counts):
+        expected.extend(
+            (req, starts[-1] + offset) for offset in range(0, count, block_size)
+        )
+        starts.append(starts[-1] + count)
+    meta = SimpleNamespace(
+        query_start_loc=torch.tensor(starts, device="cuda", dtype=torch.int32),
+        max_query_len=max(counts),
+    )
+    requests, rows = query_tiles(meta, starts[-1], block_size)
+    n = len(expected)
+    assert list(zip(requests[:n].tolist(), rows[:n].tolist())) == expected
+    assert bool((requests[n:] == -1).all())
+
+
+@pytest.mark.parametrize("rows", [9, 17, 33])
+def test_empty_indexer_rank_pads_without_launching_zero_row_topk(monkeypatch, rows):
+    from vllm.models.iquest_m2 import selection
+
+    monkeypatch.setattr(selection, "INDEXER_PARALLEL_MIN_TOKENS", 1)
+    topk, max_len = 16, 128
+
+    class EmptyRank:
+        world_size = 8
+        rank_in_group = 7
+
+        def all_gather(self, value, dim=0):
+            assert value.shape == ((rows + 7) // 8, topk)
+            assert bool((value == max_len).all())
+            return value.repeat(8, 1)
+
+    meta = SimpleNamespace(
+        query_start_loc=torch.tensor([0, rows], device="cuda", dtype=torch.int32),
+        seq_lens=torch.tensor([rows], device="cuda", dtype=torch.int32),
+        block_table=torch.arange(8, device="cuda", dtype=torch.int32)[None],
+        max_query_len=rows,
+    )
+    query = torch.empty(rows, 4, 128, device="cuda", dtype=torch.bfloat16)
+    result = selection.select_index_blocks(
+        query,
+        query[:, :, 0],
+        None,
+        meta,
+        meta,
+        torch.zeros(rows, device="cuda", dtype=torch.int64),
+        None,
+        max_len,
+        1e-6,
+        None,
+        topk=topk,
+        group=EmptyRank(),
+    )
+    torch.cuda.synchronize()
+    assert result.shape == (rows, topk)
+    assert bool((result == max_len).all())

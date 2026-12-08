@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """M2 canonical block selection using FlashInfer's stable CUDA top-k."""
 
+from types import SimpleNamespace
+
 import torch
 
 from vllm.triton_utils import tl, triton
 
-from .decode import _request_row
+from .decode import _request_row, index_scores
 
 
 @triton.jit(do_not_specialize=["NREQ"])
@@ -113,3 +115,80 @@ def select_blocks(scores, positions, meta, *, topk, max_len, prefix=0, suffix=32
         triton.next_power_of_2(max(k, topk // 4)),
     )
     return selected, valid
+
+
+INDEXER_PARALLEL_MIN_TOKENS = 2048
+
+
+def _local_metadata(meta, begin, end):
+    return SimpleNamespace(
+        query_start_loc=(meta.query_start_loc - begin).clamp(0, end - begin),
+        seq_lens=meta.seq_lens,
+        block_table=meta.block_table,
+        max_query_len=min(meta.max_query_len, end - begin),
+    )
+
+
+def select_index_blocks(
+    query,
+    weights,
+    raw,
+    raw_meta,
+    meta,
+    positions,
+    indexer,
+    max_len,
+    eps,
+    pooled,
+    *,
+    topk,
+    prefix=0,
+    suffix=32,
+    weight_scale=1.0,
+    group=None,
+):
+    """Partition eager query rows; each row retains every Indexer head."""
+    rows = query.shape[0]
+    parallel = group is not None and rows >= INDEXER_PARALLEL_MIN_TOKENS
+    if parallel:
+        chunk = triton.cdiv(rows, group.world_size)
+        begin = min(group.rank_in_group * chunk, rows)
+        end = min(begin + chunk, rows)
+        query, weights = query[begin:end], weights[begin:end]
+        positions = positions[begin:end]
+        raw_meta = _local_metadata(raw_meta, begin, end)
+        meta = _local_metadata(meta, begin, end)
+    if parallel and begin == end:
+        selected = torch.empty((0, topk), device=query.device, dtype=torch.int32)
+    else:
+        scores = index_scores(
+            query,
+            weights,
+            raw,
+            raw_meta,
+            positions,
+            indexer,
+            max_len,
+            eps,
+            pooled=pooled,
+            tensor_core=True,
+            weight_scale=weight_scale,
+        )
+        selected, _ = select_blocks(
+            scores,
+            positions,
+            meta,
+            topk=topk,
+            max_len=max_len,
+            prefix=prefix,
+            suffix=suffix,
+        )
+    if parallel:
+        if end - begin < chunk:
+            selected = torch.nn.functional.pad(
+                selected,
+                (0, 0, 0, chunk - (end - begin)),
+                value=max_len,
+            )
+        selected = group.all_gather(selected, dim=0)[:rows]
+    return selected
