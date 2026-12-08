@@ -150,7 +150,7 @@ class M2MoE(nn.Module):
         self.shared_scale = config.moe_sink_expert_gate_value
         self.row_group = _single_node_tp_group()
 
-    def forward(self, x):
+    def forward_branches(self, x):
         rows = x.shape[0]
         parallel = self.row_group is not None and rows >= self.parallel_min_tokens
         local = sequence_parallel_chunk(x) if parallel else x
@@ -172,7 +172,11 @@ class M2MoE(nn.Module):
         projected = self.fc2_latent_proj(routed)
         if parallel:
             projected = self.row_group.all_gather(projected, dim=0)[:rows]
-        return projected + self.shared(x) * self.shared_scale
+        return projected, self.shared(x)
+
+    def forward(self, x):
+        projected, shared = self.forward_branches(x)
+        return projected + shared * self.shared_scale
 
 
 class M2Attention(nn.Module):
@@ -364,6 +368,16 @@ class M2DecoderLayer(nn.Module):
                 self.pre_mlp_layernorm,
                 self.attn_scale,
             )
+            if isinstance(self.mlp, M2MoE):
+                routed, shared = self.mlp.forward_branches(mlp_input)
+                return scaled_residual(
+                    routed,
+                    x,
+                    self.ffn_scale,
+                    self.post_mlp_layernorm if self.first else None,
+                    shared=shared,
+                    shared_scale=self.mlp.shared_scale,
+                )
             return scaled_residual(
                 self.mlp(mlp_input),
                 x,

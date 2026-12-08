@@ -120,6 +120,7 @@ def post_attention_and_mlp_input(a, residual, post, pre, scale):
 @triton.jit
 def _finish(
     Y,
+    SHARED,
     RES,
     W,
     OUT,
@@ -128,6 +129,8 @@ def _finish(
     SY: tl.constexpr,
     SR: tl.constexpr,
     HAS_NORM: tl.constexpr,
+    HAS_SHARED: tl.constexpr,
+    SHARED_SCALE: tl.constexpr,
     EPS: tl.constexpr,
     ZERO: tl.constexpr,
     SCALE: tl.constexpr,
@@ -135,6 +138,10 @@ def _finish(
     row = tl.program_id(0).to(tl.int64)
     col = tl.arange(0, B)
     value = tl.load(Y + row * SY + col, col < D, 0).to(tl.float32)
+    if HAS_SHARED:
+        shared = tl.load(SHARED + row * D + col, col < D, 0).to(tl.float32)
+        shared = (shared * SHARED_SCALE).to(Y.dtype.element_ty).to(tl.float32)
+        value = (value + shared).to(Y.dtype.element_ty).to(tl.float32)
     if HAS_NORM:
         weight = tl.load(W + col, col < D, 0).to(tl.float32) + ZERO
         value = (value * tl.rsqrt(tl.sum(value * value, 0) / D + EPS)) * weight
@@ -146,11 +153,13 @@ def _finish(
     tl.store(OUT + row * D + col, residual + scaled, col < D)
 
 
-def scaled_residual(y, residual, scale, norm=None):
+def scaled_residual(y, residual, scale, norm=None, *, shared=None, shared_scale=1.0):
     assert norm is None or not norm.keep_fp32
+    assert shared is None or (shared.is_contiguous() and shared.shape == y.shape)
     out = torch.empty(y.shape, device=y.device, dtype=torch.float32)
     _finish[(y.shape[0],)](
         y,
+        shared if shared is not None else y,
         residual,
         norm.weight if norm is not None else y,
         out,
@@ -159,6 +168,8 @@ def scaled_residual(y, residual, scale, norm=None):
         y.stride(0),
         residual.stride(0),
         norm is not None,
+        shared is not None,
+        shared_scale,
         norm.eps if norm is not None else 0.0,
         norm.zero_centered if norm is not None else False,
         scale,

@@ -53,3 +53,34 @@ def test_fused_norms_preserve_rounding(width, keep, zero, magnitude):
             for final_norm in [None, last]:
                 y = final_norm(a) if final_norm is not None else a
                 _bits_equal(scaled_residual(a, x, scale, final_norm), x + y * scale)
+                shared = a.flip(0).contiguous()
+                combined = a + shared * 0.137
+                expected = final_norm(combined) if final_norm is not None else combined
+                _bits_equal(
+                    scaled_residual(
+                        a, x, scale, final_norm, shared=shared, shared_scale=0.137
+                    ),
+                    x + expected * scale,
+                )
+
+
+@pytest.mark.parametrize("shared_scale", [0.25, 0.137, -0.731])
+def test_shared_fusion_preserves_bf16_subnormals(shared_scale):
+    from vllm.models.iquest_m2.fused_norms import scaled_residual
+
+    bits = torch.tensor(
+        [0, 1, 2, 3, 7, 127, 128, 129, 255, 256, -32768, -32767, -32641],
+        device="cuda",
+        dtype=torch.int16,
+    )
+    y = bits.repeat(128).view(torch.bfloat16).reshape(-1, 128)
+    shared = y.flip(0).contiguous()
+    residual = torch.zeros_like(y, dtype=torch.float32)
+    scale = 0.137
+    expected = ((y + shared * shared_scale) * scale).float()
+    actual = scaled_residual(
+        y, residual, scale, shared=shared, shared_scale=shared_scale
+    )
+    # Signed zero can change when added to the FP32 residual, as in the
+    # original residual addition; all nonzero subnormal payloads must match.
+    _bits_equal(actual, residual + expected)
