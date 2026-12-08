@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Paged M2 CUDA attention for prefill, decode and mixed scheduler steps."""
 
+import torch
+
 from vllm.forward_context import get_forward_context
 from vllm.triton_utils import triton
 from vllm.v1.attention.backend import AttentionCGSupport
@@ -11,7 +13,7 @@ from vllm.v1.attention.backends.triton_attn import (
     TritonAttentionMetadataBuilder,
 )
 
-from .decode import attend, index_scores
+from .decode import attend, index_scores, prepare_index_pool, swa_prefill
 from .flashinfer import prefill
 from .selection import select_blocks
 
@@ -58,6 +60,15 @@ class M2AttentionImpl(TritonAttentionImpl):
             raw_meta = get_forward_context().attn_metadata[owner.index_cache.layer_name]
             idx_q, idx_w = owner.projected
             width = len(owner.targets)
+            pooled = None
+            if not graph_decode:
+                pooled = prepare_index_pool(
+                    owner.index_cache,
+                    raw_meta,
+                    owner.indexer,
+                    max_len,
+                    owner.config.rms_norm_eps,
+                )
             for slot, target in enumerate(owner.targets):
                 branch_q = idx_q.chunk(width, dim=-2)[slot]
                 branch_w = idx_w.chunk(width, dim=-1)[slot]
@@ -70,6 +81,8 @@ class M2AttentionImpl(TritonAttentionImpl):
                     owner.indexer,
                     max_len,
                     owner.config.rms_norm_eps,
+                    pooled=pooled,
+                    tensor_core=not graph_decode,
                     weight_scale=width**0.5
                     if owner.indexer.head_aggregation == "weighted_sum"
                     else 1.0,
@@ -100,6 +113,20 @@ class M2AttentionImpl(TritonAttentionImpl):
                 window=owner.window,
                 k_scale=layer._k_scale,
                 v_scale=layer._v_scale,
+            )
+        if (
+            not graph_decode
+            and owner.window is not None
+            and kv_cache.dtype == query.dtype == torch.bfloat16
+        ):
+            return swa_prefill(
+                query,
+                kv_cache,
+                meta,
+                owner.positions,
+                output,
+                sink=owner.sink_token,
+                window=owner.window,
             )
         return attend(
             query,

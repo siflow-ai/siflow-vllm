@@ -17,6 +17,124 @@ def _request_row(QSTART, q, NREQ, R: tl.constexpr):
     return req, tl.sum(belongs.to(tl.int32), 0) > 0
 
 
+@triton.jit
+def _pool_keys(
+    RAW,
+    TABLE,
+    K_GAMMA,
+    INV_FREQ,
+    req,
+    start,
+    count,
+    valid,
+    length,
+    pos,
+    raw_sb: tl.constexpr,
+    raw_sn: tl.constexpr,
+    table_s: tl.constexpr,
+    PAGE: tl.constexpr,
+    D: tl.constexpr,
+    B: tl.constexpr,
+    ROPE: tl.constexpr,
+    EPS: tl.constexpr,
+):
+    dims = tl.arange(0, D)
+    pooled = tl.full((B, D), 0, tl.float32)
+    for offset in range(4):
+        token = start + offset
+        mask = valid & (token <= pos) & (token < length)
+        page = tl.load(TABLE + req * table_s + token // PAGE, mask, 0)
+        raw = tl.load(
+            RAW
+            + page[:, None].to(tl.int64) * raw_sb
+            + (token % PAGE)[:, None] * raw_sn
+            + dims[None, :],
+            mask[:, None],
+            0,
+        ).to(tl.float32)
+        pooled += raw
+    pooled = (pooled / count[:, None]).to(tl.bfloat16)
+    inv_rms = tl.rsqrt(
+        tl.sum(pooled.to(tl.float32) * pooled.to(tl.float32), 1) / D + EPS
+    ).to(tl.bfloat16)
+    normalized = (pooled.to(tl.float32) * inv_rms[:, None].to(tl.float32)).to(
+        tl.bfloat16
+    )
+    gamma = tl.load(K_GAMMA + dims)
+    normalized = (normalized.to(tl.float32) * gamma[None, :].to(tl.float32)).to(
+        tl.bfloat16
+    )
+    # Match prepare_mean_keys: BF16 cosine/sine, rounded products, then sum.
+    if ROPE > 0:
+        half = ROPE // 2
+        paired = tl.where(dims < half, dims + half, dims - half)
+        # Gather along the contiguous vector axis without re-reading raw KV.
+        rotated = tl.gather(normalized, tl.broadcast_to(paired[None, :], (B, D)), 1)
+        rotated = tl.where(
+            dims[None, :] < half, -rotated.to(tl.float32), rotated.to(tl.float32)
+        )
+        inv = tl.load(INV_FREQ + dims % half, dims < ROPE, 0)
+        angle = start[:, None].to(tl.float32) * inv[None, :]
+        cosine = libdevice.cos(angle).to(tl.bfloat16)
+        sine = libdevice.sin(angle).to(tl.bfloat16)
+        first = (normalized.to(tl.float32) * cosine.to(tl.float32)).to(tl.bfloat16)
+        second = (rotated * sine.to(tl.float32)).to(tl.bfloat16)
+        transformed = (first.to(tl.float32) + second.to(tl.float32)).to(tl.bfloat16)
+        normalized = tl.where(dims[None, :] < ROPE, transformed, normalized)
+    return normalized
+
+
+@triton.jit
+def _prepare_pool(
+    RAW,
+    TABLE,
+    SEQ,
+    K_GAMMA,
+    INV_FREQ,
+    OUT,
+    raw_sb: tl.constexpr,
+    raw_sn: tl.constexpr,
+    table_s: tl.constexpr,
+    PAGE: tl.constexpr,
+    NBLOCK: tl.constexpr,
+    D: tl.constexpr,
+    B: tl.constexpr,
+    ROPE: tl.constexpr,
+    EPS: tl.constexpr,
+):
+    req = tl.program_id(0)
+    blocks = tl.program_id(1) * B + tl.arange(0, B)
+    length = tl.load(SEQ + req)
+    start = blocks * 4
+    valid = (blocks < NBLOCK) & (start + 4 <= length)
+    keys = _pool_keys(
+        RAW,
+        TABLE,
+        K_GAMMA,
+        INV_FREQ,
+        req,
+        start,
+        tl.full((B,), 4, tl.int32),
+        valid,
+        length,
+        length - 1,
+        raw_sb,
+        raw_sn,
+        table_s,
+        PAGE,
+        D,
+        B,
+        ROPE,
+        EPS,
+    )
+    dims = tl.arange(0, D)
+    tl.store(
+        OUT + (req * NBLOCK + blocks[:, None]) * D + dims[None, :],
+        keys,
+        (blocks < NBLOCK)[:, None],
+    )
+
+
 @triton.jit(do_not_specialize=["NREQ"])
 def _index_scores(
     Q,
@@ -47,6 +165,8 @@ def _index_scores(
     EPS: tl.constexpr,
     SCALE: tl.constexpr,
     WEIGHT_SCALE: tl.constexpr,
+    POOL,
+    USE_POOL: tl.constexpr,
 ):
     row = tl.program_id(0)
     blocks = tl.program_id(1) * B + tl.arange(0, B)
@@ -62,48 +182,59 @@ def _index_scores(
         count = tl.minimum(4, pos + 1 - start)
         valid = active & (blocks < NBLOCK) & (count > 0)
         count = tl.maximum(count, 1)
-        pooled = tl.full((B, D), 0, tl.float32)
-        for offset in range(4):
-            token = start + offset
-            mask = valid & (token <= pos) & (token < length)
-            page = tl.load(TABLE + req * table_s + token // PAGE, mask, 0)
-            raw = tl.load(
-                RAW
-                + page[:, None].to(tl.int64) * raw_sb
-                + (token % PAGE)[:, None] * raw_sn
-                + dims[None, :],
-                mask[:, None],
+        if USE_POOL:
+            normalized = tl.load(
+                POOL + (req * NBLOCK + blocks[:, None]) * D + dims[None, :],
+                (blocks < NBLOCK)[:, None],
                 0,
-            ).to(tl.float32)
-            pooled += raw
-        pooled = (pooled / count[:, None]).to(tl.bfloat16)
-        inv_rms = tl.rsqrt(
-            tl.sum(pooled.to(tl.float32) * pooled.to(tl.float32), 1) / D + EPS
-        ).to(tl.bfloat16)
-        normalized = (pooled.to(tl.float32) * inv_rms[:, None].to(tl.float32)).to(
-            tl.bfloat16
-        )
-        gamma = tl.load(K_GAMMA + dims)
-        normalized = (normalized.to(tl.float32) * gamma[None, :].to(tl.float32)).to(
-            tl.bfloat16
-        )
-        # Match prepare_mean_keys: BF16 cosine/sine, rounded products, then sum.
-        if ROPE > 0:
-            half = ROPE // 2
-            paired = tl.where(dims < half, dims + half, dims - half)
-            # Gather along the contiguous vector axis without re-reading raw KV.
-            rotated = tl.gather(normalized, tl.broadcast_to(paired[None, :], (B, D)), 1)
-            rotated = tl.where(
-                dims[None, :] < half, -rotated.to(tl.float32), rotated.to(tl.float32)
             )
-            inv = tl.load(INV_FREQ + dims % half, dims < ROPE, 0)
-            angle = start[:, None].to(tl.float32) * inv[None, :]
-            cosine = libdevice.cos(angle).to(tl.bfloat16)
-            sine = libdevice.sin(angle).to(tl.bfloat16)
-            first = (normalized.to(tl.float32) * cosine.to(tl.float32)).to(tl.bfloat16)
-            second = (rotated * sine.to(tl.float32)).to(tl.bfloat16)
-            transformed = (first.to(tl.float32) + second.to(tl.float32)).to(tl.bfloat16)
-            normalized = tl.where(dims[None, :] < ROPE, transformed, normalized)
+            # The query's final group can contain one to three tokens. Its
+            # causal mean cannot use the completed group of later queries.
+            if (pos % 4 != 3) & (tl.program_id(1) == pos // (4 * B)):
+                partial = _pool_keys(
+                    RAW,
+                    TABLE,
+                    K_GAMMA,
+                    INV_FREQ,
+                    req,
+                    start,
+                    count,
+                    valid,
+                    length,
+                    pos,
+                    raw_sb,
+                    raw_sn,
+                    table_s,
+                    PAGE,
+                    D,
+                    B,
+                    ROPE,
+                    EPS,
+                )
+                normalized = tl.where(
+                    (blocks == pos // 4)[:, None], partial, normalized
+                )
+        else:
+            normalized = _pool_keys(
+                RAW,
+                TABLE,
+                K_GAMMA,
+                INV_FREQ,
+                req,
+                start,
+                count,
+                valid,
+                length,
+                pos,
+                raw_sb,
+                raw_sn,
+                table_s,
+                PAGE,
+                D,
+                B,
+                ROPE,
+                EPS,
+            )
         heads = tl.arange(0, DH)
         query = tl.load(
             Q + row * q_s0 + heads[:, None] * q_s1 + dims[None, :],
@@ -118,6 +249,99 @@ def _index_scores(
         tl.store(OUT + row * NBLOCK + blocks, scores, blocks < NBLOCK)
     else:
         tl.store(OUT + row * NBLOCK + blocks, -float("inf"), blocks < NBLOCK)
+
+
+@triton.jit
+def _index_scores_gemm(
+    Q,
+    W,
+    POOL,
+    RAW,
+    K_GAMMA,
+    INV_FREQ,
+    POS,
+    QSTART,
+    SEQ,
+    TABLE,
+    OUT,
+    q_s0: tl.constexpr,
+    q_s1: tl.constexpr,
+    w_s0: tl.constexpr,
+    raw_sb: tl.constexpr,
+    raw_sn: tl.constexpr,
+    table_s: tl.constexpr,
+    PAGE: tl.constexpr,
+    NBLOCK: tl.constexpr,
+    D: tl.constexpr,
+    H: tl.constexpr,
+    ROPE: tl.constexpr,
+    EPS: tl.constexpr,
+    SCALE: tl.constexpr,
+    WEIGHT_SCALE: tl.constexpr,
+    BQ: tl.constexpr,
+    BK: tl.constexpr,
+):
+    req = tl.program_id(0)
+    begin = tl.load(QSTART + req)
+    end = tl.load(QSTART + req + 1)
+    first_row = begin + tl.program_id(1) * BQ
+    if first_row < end:
+        row = first_row + tl.arange(0, BQ)
+        block = tl.program_id(2) * BK + tl.arange(0, BK)
+        dim = tl.arange(0, D)
+        active = row < end
+        pos = tl.load(POS + row, active, 0)
+        length = tl.load(SEQ + req)
+        keys = tl.load(
+            POOL + (req * NBLOCK + block[None, :]) * D + dim[:, None],
+            (block < NBLOCK)[None, :],
+            0,
+        )
+        scores = tl.full((BQ, BK), 0, tl.float32)
+        # Only one partial group per query; preserve its query-specific mean.
+        partial = _pool_keys(
+            RAW,
+            TABLE,
+            K_GAMMA,
+            INV_FREQ,
+            req,
+            pos // 4 * 4,
+            pos % 4 + 1,
+            active,
+            length,
+            pos,
+            raw_sb,
+            raw_sn,
+            table_s,
+            PAGE,
+            D,
+            BQ,
+            ROPE,
+            EPS,
+        )
+        for head in range(H):
+            query = tl.load(
+                Q + row[:, None] * q_s0 + head * q_s1 + dim[None, :], active[:, None], 0
+            )
+            dots = tl.dot(query, keys, out_dtype=tl.float32)
+            partial_dot = tl.sum(query.to(tl.float32) * partial.to(tl.float32), 1)
+            dots = tl.where(
+                ((block[None, :] == pos[:, None] // 4) & (pos[:, None] % 4 != 3)),
+                partial_dot[:, None],
+                dots,
+            )
+            weight = tl.load(W + row * w_s0 + head, active, 0).to(tl.float32)
+            weight = (weight * WEIGHT_SCALE).to(tl.bfloat16).to(tl.float32)
+            scores += tl.maximum(dots, 0) * weight[:, None]
+        scores *= SCALE
+        scores = tl.where(
+            (block[None, :] * 4 <= pos[:, None]) & (length > 0), scores, -float("inf")
+        )
+        tl.store(
+            OUT + row[:, None] * NBLOCK + block[None, :],
+            scores,
+            active[:, None] & (block < NBLOCK)[None, :],
+        )
 
 
 @triton.jit(do_not_specialize=["NREQ"])
@@ -256,6 +480,37 @@ def _attention(
     tl.store(OUT + row * HQ * D + head * D + dims, accumulator)
 
 
+def prepare_index_pool(raw_layer, meta, indexer, max_len, eps):
+    """Prepare only complete four-token groups, once for both query branches."""
+    cache = raw_layer.kv_cache
+    blocks = triton.cdiv(max_len, 4)
+    pooled = torch.empty(
+        (meta.seq_lens.shape[0], blocks, indexer.head_dim),
+        device=cache.device,
+        dtype=torch.bfloat16,
+    )
+    _prepare_pool[(meta.seq_lens.shape[0], triton.cdiv(blocks, 16))](
+        cache,
+        meta.block_table,
+        meta.seq_lens,
+        indexer.k_norm.weight,
+        indexer.rotary_emb.inv_freq,
+        pooled,
+        cache.stride(0),
+        cache.stride(2),
+        meta.block_table.stride(0),
+        cache.shape[2],
+        blocks,
+        indexer.head_dim,
+        16,
+        indexer.rope_dim,
+        eps,
+        num_warps=4,
+        enable_fp_fusion=False,
+    )
+    return pooled
+
+
 def index_scores(
     query,
     weights,
@@ -268,12 +523,53 @@ def index_scores(
     weight_scale=1.0,
     pool_blocks=16,
     num_warps=8,
+    pooled=None,
+    tensor_core=False,
 ):
     blocks = triton.cdiv(max_len, 4)
     scores = torch.empty(
         (query.shape[0], blocks), dtype=torch.float32, device=query.device
     )
     cache = raw_layer.kv_cache
+    if tensor_core and pooled is not None:
+        _index_scores_gemm[
+            (
+                meta.seq_lens.shape[0],
+                triton.cdiv(meta.max_query_len, 16),
+                triton.cdiv(blocks, 64),
+            )
+        ](
+            query,
+            weights,
+            pooled,
+            cache,
+            indexer.k_norm.weight,
+            indexer.rotary_emb.inv_freq,
+            positions,
+            meta.query_start_loc,
+            meta.seq_lens,
+            meta.block_table,
+            scores,
+            query.stride(0),
+            query.stride(1),
+            weights.stride(0),
+            cache.stride(0),
+            cache.stride(2),
+            meta.block_table.stride(0),
+            cache.shape[2],
+            blocks,
+            indexer.head_dim,
+            query.shape[1],
+            indexer.rope_dim,
+            eps,
+            indexer.head_dim**-0.5,
+            weight_scale,
+            16,
+            64,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+        return scores
     _index_scores[(query.shape[0], triton.cdiv(blocks, pool_blocks))](
         query,
         weights,
@@ -303,10 +599,170 @@ def index_scores(
         eps,
         indexer.head_dim**-0.5,
         weight_scale,
+        pooled if pooled is not None else query,
+        pooled is not None,
         num_warps=num_warps,
         enable_fp_fusion=False,
     )
     return scores
+
+
+@triton.jit
+def _swa_prefill(
+    Q,
+    CACHE,
+    SINK,
+    POS,
+    QSTART,
+    SEQ,
+    TABLE,
+    OUT,
+    q_s0: tl.constexpr,
+    q_s1: tl.constexpr,
+    cb: tl.constexpr,
+    ch: tl.constexpr,
+    cn: tl.constexpr,
+    tb: tl.constexpr,
+    ss0: tl.constexpr,
+    ss1: tl.constexpr,
+    PAGE: tl.constexpr,
+    D: tl.constexpr,
+    HQ: tl.constexpr,
+    HKV: tl.constexpr,
+    NSINK: tl.constexpr,
+    WINDOW: tl.constexpr,
+    BQ: tl.constexpr,
+    BK: tl.constexpr,
+    BS: tl.constexpr,
+):
+    req, tile, head = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    begin = tl.load(QSTART + req)
+    end = tl.load(QSTART + req + 1)
+    if tile * BQ < end - begin:
+        row = begin + tile * BQ + tl.arange(0, BQ)
+        validq = row < end
+        pos = tl.load(POS + row, validq, 0)
+        d = tl.arange(0, D)
+        kvh = head // (HQ // HKV)
+        query = tl.load(
+            Q + row[:, None] * q_s0 + head * q_s1 + d[None, :], validq[:, None], 0
+        )
+        length = tl.load(SEQ + req)
+        first_pos = tl.load(POS + begin + tile * BQ)
+        first_k = tl.maximum(0, first_pos - WINDOW)
+        last_k = tl.minimum(length, first_pos + BQ)
+        maximum = tl.full((BQ,), -float("inf"), tl.float32)
+        denominator = tl.full((BQ,), 0, tl.float32)
+        if NSINK > 0:
+            si = tl.arange(0, BS)
+            sk = tl.load(
+                SINK + si[None, :] * ss0 + kvh * ss1 + d[:, None],
+                (si < NSINK)[None, :],
+                0,
+            )
+            sink_score = tl.dot(query, sk, out_dtype=tl.float32) * (D**-0.5)
+            sink_score = tl.where((si < NSINK)[None, :], sink_score, -float("inf"))
+            maximum = tl.max(sink_score, 1)
+            denominator = tl.sum(tl.exp(sink_score - maximum[:, None]), 1)
+        for tile_k in range(tl.cdiv(last_k - first_k, BK)):
+            token = first_k + tile_k * BK + tl.arange(0, BK)
+            page = tl.load(TABLE + req * tb + token // PAGE, token < length, 0).to(
+                tl.int64
+            )
+            address = (
+                page[None, :] * cb
+                + kvh * ch
+                + (token % PAGE)[None, :] * cn
+                + d[:, None]
+            )
+            key = tl.load(CACHE + address, (token < length)[None, :], 0)
+            score = tl.dot(query, key, out_dtype=tl.float32) * (D**-0.5)
+            visible = (
+                validq[:, None]
+                & (token[None, :] < length)
+                & (token[None, :] <= pos[:, None])
+                & (token[None, :] >= pos[:, None] - WINDOW)
+            )
+            score = tl.where(visible, score, -float("inf"))
+            new_max = tl.maximum(maximum, tl.max(score, 1))
+            alpha = tl.exp(maximum - new_max)
+            denominator = denominator * alpha + tl.sum(
+                tl.exp(score - new_max[:, None]), 1
+            )
+            maximum = new_max
+        lse = maximum + tl.log(denominator)
+        acc = tl.full((BQ, D), 0, tl.float32)
+        for tile_k in range(tl.cdiv(last_k - first_k, BK)):
+            token = first_k + tile_k * BK + tl.arange(0, BK)
+            page = tl.load(TABLE + req * tb + token // PAGE, token < length, 0).to(
+                tl.int64
+            )
+            address = (
+                page[None, :] * cb
+                + kvh * ch
+                + (token % PAGE)[None, :] * cn
+                + d[:, None]
+            )
+            key = tl.load(CACHE + address, (token < length)[None, :], 0)
+            value = tl.load(
+                CACHE
+                + page[:, None] * cb
+                + kvh * ch
+                + (token % PAGE)[:, None] * cn
+                + D
+                + d[None, :],
+                (token < length)[:, None],
+                0,
+            )
+            score = tl.dot(query, key, out_dtype=tl.float32) * (D**-0.5)
+            visible = (
+                validq[:, None]
+                & (token[None, :] < length)
+                & (token[None, :] <= pos[:, None])
+                & (token[None, :] >= pos[:, None] - WINDOW)
+            )
+            probability = tl.where(visible, tl.exp(score - lse[:, None]), 0).to(
+                tl.bfloat16
+            )
+            acc = tl.dot(probability, value, acc)
+        tl.store(
+            OUT + row[:, None] * HQ * D + head * D + d[None, :], acc, validq[:, None]
+        )
+
+
+def swa_prefill(query, cache, meta, positions, output, *, sink, window):
+    _swa_prefill[
+        (meta.seq_lens.shape[0], triton.cdiv(meta.max_query_len, 32), query.shape[1])
+    ](
+        query,
+        cache,
+        sink if sink is not None else query,
+        positions,
+        meta.query_start_loc,
+        meta.seq_lens,
+        meta.block_table,
+        output,
+        query.stride(0),
+        query.stride(1),
+        cache.stride(0),
+        cache.stride(1),
+        cache.stride(2),
+        meta.block_table.stride(0),
+        sink.stride(0) if sink is not None else 0,
+        sink.stride(1) if sink is not None else 0,
+        cache.shape[2],
+        query.shape[2],
+        query.shape[1],
+        cache.shape[1],
+        sink.shape[0] if sink is not None else 0,
+        window,
+        32,
+        64,
+        max(16, triton.next_power_of_2(sink.shape[0])) if sink is not None else 16,
+        num_warps=4,
+        enable_fp_fusion=False,
+    )
+    return output
 
 
 def attend(
