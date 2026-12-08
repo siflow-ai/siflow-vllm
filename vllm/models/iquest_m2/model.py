@@ -345,6 +345,31 @@ class M2DecoderLayer(nn.Module):
             install_hybrid_backends(self)
 
     def forward(self, x, positions, selections):
+        if x.is_cuda:
+            from .fused_norms import (
+                norm_attention_inputs,
+                post_attention_and_mlp_input,
+                scaled_residual,
+            )
+
+            normalized, attention_input = norm_attention_inputs(
+                x, self.input_layernorm, self.self_attn.q_norm.weight.dtype
+            )
+            residual = x.float() if self.first else normalized
+            attended = self.self_attn(attention_input, positions, selections)
+            x, mlp_input = post_attention_and_mlp_input(
+                attended,
+                residual,
+                self.post_self_attention_layernorm,
+                self.pre_mlp_layernorm,
+                self.attn_scale,
+            )
+            return scaled_residual(
+                self.mlp(mlp_input),
+                x,
+                self.ffn_scale,
+                self.post_mlp_layernorm if self.first else None,
+            )
         normalized = self.input_layernorm(x)
         residual = x.float() if self.first else normalized.float()
         x = (
