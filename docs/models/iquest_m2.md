@@ -2,8 +2,9 @@
 
 This adapter targets the exported `261120_ss` M2 checkpoint and vLLM **0.32.0**
 (`5df63a7203cdb9328d824a27b682e77c7b9928be`). Load the checkpoint's Python
-files with `--trust-remote-code`; its OE hash and ISA reference functions remain
-the authority for those operations.
+files with `--trust-remote-code` for configuration and CPU OE hash semantics.
+The checkpoint ISA functions are offline correctness oracles, not GPU serving
+backends.
 
 ## Model and precision
 
@@ -86,8 +87,10 @@ the exported FP32 PV and external sink correction. Indexer mean keys retain the
 BF16 mean rounding, FP32 variance reduction, BF16 reciprocal/product
 rounding, and BF16 indexer RoPE with FP32 phase arithmetic.
 Invalid future pool tiles write only `-inf`, so a large configured context does
-not require normalizing nonexistent keys. The checkpoint's canonical top-k
-selection remains in use. CPU metadata reads are confined to eager prefill and
+not require normalizing nonexistent keys. FlashInfer CUDA Top-K followed by Triton stable ordering implements the
+checkpoint canonical block selection, including fixed prefix/suffix blocks and
+ascending block-ID ties. Eager score capacities use length buckets; request
+counts are runtime arguments, avoiding a new specialization at each mixed step. CPU metadata reads are confined to eager prefill and
 the model-state OE preprocessing.
 
 MTP uses vLLM's native serial proposer/verifier. The checkpoint has one learned
@@ -103,14 +106,50 @@ decode and `(steps + 1)` target verification batches. The example uses three
 steps. For five steps, use `[1,2,4,6,12,24]`. To disable both features, omit the
 speculative config and use `--enforce-eager`.
 
+## Native prefill and decode backends
+
+GPU attention and Indexer execution use native CUDA/Triton kernels in prefill,
+decode and mixed steps. HF attention and Torch eager score/softmax/PV loops are
+only offline references.
+
+| Component | Backend |
+|---|---|
+| SWA, all step types | Paged Triton with inclusive window and learned sink keys |
+| Sparse, all step types | Paged Triton preserving FP32 probabilities/PV and external sink correction |
+| Global/MTP prefill, head size at least 64 | FlashInfer FA3 with sink keys prepended, zero sink values, bottom-right causal alignment |
+| Global/MTP decode and small test heads | Paged Triton |
+| Indexer projections | vLLM ReplicatedLinear, BF16 |
+| Indexer query transform and four-token mean/key scores | Fused Triton |
+| Indexer Top-K | FlashInfer stable CUDA Top-K plus Triton ordering/expansion |
+| Norm, RoPE and sink routing | Rounding-preserving Triton |
+| Quantized linears/experts | Existing Marlin backends |
+| BF16 MTP experts | Existing vLLM Triton FusedMoE |
+
+The FlashInfer prefill helper also supports an FA2 custom-mask SWA path for
+comparison. The current helper gathers full history; its tested wrapper is
+slower than paged Triton. This does not rule out a faster FA2 adapter that trims
+KV to the chunk plus its left window, or uses a paged wrapper. FA3 supports ordinary causal attention on the H20 environment but rejects
+the tested custom SWA mask. M2 Sparse is GQA with head size 128, not DeepSeek's
+512/576-wide Sparse MLA, and requires FP32 P/PV; those kernels are not drop-in
+replacements. Changing P to BF16 to call FA is not part of this adaptation.
+FlashInfer's separate SIMT decode code does use FP32 probability/value
+accumulation and exposes an FP32 output option. That is a further reuse
+candidate, requiring a graph-safe mapping from M2's four-token selected blocks
+to paged KV (including partial final blocks) and sink correction before the BF16
+cast; it is not interchangeable with the FA2/FA3 tensor-core prefill API.
+
+FlashInfer JIT requires a matching CUDA compiler. The validated runtime uses
+CUDA 12.9 NVCC and curand headers; the image's CUDA 12.3 compiler rejects the
+current FlashInfer compiler flags. Compile and warm up before benchmarking.
+
 ## Current limits
 
-Prefill still uses scheduler-owned paged KV and the HF ISA oracle, with bounded
-query tiles. Full-history raw Indexer keys and full-history main KV are retained,
-including SWA layers; memory and performance do not represent the optimized
-Ascend short-tail/pool implementation. PP, PCP and DCP require size one. Graph
-validation currently targets BF16 weights and BF16 KV. PD transfer, production
-performance and long-form model accuracy are not validated.
+Full-history raw Indexer keys and full-history main KV are retained, including
+SWA layers; memory and performance do not represent the Ascend short-tail/pool
+implementation. PP, PCP and DCP require size one. Graph validation covers BF16
+and native MXFP8 weights with BF16 KV. FP8 KV mixed-step kernels have numerical
+tests, but the full-model FP8 KV graph guard remains in place. PD transfer and
+long-form model accuracy are not validated.
 
 FP8 weights and FP8 KV are separate settings. Ascend `fa_v` calibration must be explicitly converted
 before using CUDA FP8 KV; the loader refuses to silently discard that scale.
@@ -125,3 +164,10 @@ and a 128K configured capacity over a short prefix. Integration artifacts for th
 private checkpoint are under:
 
 `/volume/hisys-share/alan/codex/m2-vllm-cuda-graph-mtp-20261208/`
+
+`test_iquest_m2_cuda.py` checks strided QKV norms, long-position rotary,
+canonical fixed/tied block selection, valid router IDs for graph warmup NaNs,
+and native/byte FP8 KV with mixed requests. Backend validation and performance
+artifacts are under:
+
+`/volume/hisys-share/alan/codex/m2-cuda-attention-backends-20261209/`

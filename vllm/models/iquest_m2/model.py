@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """M2 CUDA adapter, ported from the Ascend M2 tensor-parallel model.
 
-The HF checkpoint remains authoritative for OE and ISA selection semantics.
-CUDA attention initially uses a paged reference implementation for validation.
+The HF checkpoint defines configuration and CPU OE semantics. Attention and
+Indexer execution use CUDA kernels, including prefill and mixed steps.
 """
 
 import math
@@ -34,6 +34,7 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.v1.attention.backend import max_decode_query_len
 
 from .attention import M2AttentionBackend
+from .indexer import M2Indexer
 from .ops import M2RMSNorm, apply_rope, m2_router
 
 
@@ -158,7 +159,6 @@ class M2Attention(nn.Module):
         self.config, self.index, self.targets = config, index, targets
         self.raw_cache_only = False
         self.use_isa = bool(config.isa and config.isa_layer_pattern[index])
-        self.isa = sys.modules[hf.M2ISAIndexer.__module__]
         group = get_tp_group()
         tp, kv, dim = group.world_size, config.num_key_value_heads, config.head_dim
         if config.num_attention_heads % tp or max(tp, kv) % min(tp, kv):
@@ -225,7 +225,7 @@ class M2Attention(nn.Module):
         )
         object.__setattr__(self.attn, "m2_owner", self)
         if self.use_isa and targets:
-            self.indexer = hf.M2ISAIndexer(config)
+            self.indexer = M2Indexer(config, f"{prefix}.indexer")
             raw_config = copy(cache_config)
             raw_config.cache_dtype = "auto"
             raw_config.calculate_kv_scales = False
@@ -248,12 +248,7 @@ class M2Attention(nn.Module):
         dtype = self.q_norm.weight.dtype
         x = x.to(dtype)
         if self.use_isa and self.targets:
-            idx_q, _, idx_w, raw = self.indexer(
-                x,
-                positions[None],
-                num_key_value_heads=self.config.num_key_value_heads,
-                return_raw_key=True,
-            )
+            idx_q, idx_w, raw = self.indexer(x, positions)
             self.projected = idx_q, idx_w
             raw = raw[:, None].contiguous()
             self.index_cache(raw, raw, raw)

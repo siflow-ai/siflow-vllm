@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Capture-safe decode kernels. Scores, softmax and accumulators remain FP32."""
+"""Paged prefill/decode kernels with FP32 scores, softmax and accumulators."""
 
 import torch
 from triton.language.extra.cuda import libdevice
@@ -8,7 +8,7 @@ from vllm.triton_utils import tl, triton
 
 
 @triton.jit
-def _request_row(QSTART, q, NREQ: tl.constexpr, R: tl.constexpr):
+def _request_row(QSTART, q, NREQ, R: tl.constexpr):
     rows = tl.arange(0, R)
     begin = tl.load(QSTART + rows, rows < NREQ, 0)
     end = tl.load(QSTART + rows + 1, rows < NREQ, 0)
@@ -17,7 +17,7 @@ def _request_row(QSTART, q, NREQ: tl.constexpr, R: tl.constexpr):
     return req, tl.sum(belongs.to(tl.int32), 0) > 0
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["NREQ"])
 def _index_scores(
     Q,
     W,
@@ -35,7 +35,7 @@ def _index_scores(
     raw_sb: tl.constexpr,
     raw_sn: tl.constexpr,
     table_s: tl.constexpr,
-    NREQ: tl.constexpr,
+    NREQ,
     NR: tl.constexpr,
     D: tl.constexpr,
     H: tl.constexpr,
@@ -46,6 +46,7 @@ def _index_scores(
     ROPE: tl.constexpr,
     EPS: tl.constexpr,
     SCALE: tl.constexpr,
+    WEIGHT_SCALE: tl.constexpr,
 ):
     row = tl.program_id(0)
     blocks = tl.program_id(1) * B + tl.arange(0, B)
@@ -68,7 +69,7 @@ def _index_scores(
             page = tl.load(TABLE + req * table_s + token // PAGE, mask, 0)
             raw = tl.load(
                 RAW
-                + page[:, None] * raw_sb
+                + page[:, None].to(tl.int64) * raw_sb
                 + (token % PAGE)[:, None] * raw_sn
                 + dims[None, :],
                 mask[:, None],
@@ -111,6 +112,7 @@ def _index_scores(
         ).to(tl.float32)
         dots = tl.sum(query[:, None, :] * normalized[None, :, :].to(tl.float32), 2)
         weights = tl.load(W + row * w_s0 + heads, heads < H, 0).to(tl.float32)
+        weights = (weights * WEIGHT_SCALE).to(tl.bfloat16).to(tl.float32)
         scores = tl.sum(tl.maximum(dots, 0) * weights[:, None], 0) * SCALE
         scores = tl.where(valid, scores, -float("inf"))
         tl.store(OUT + row * NBLOCK + blocks, scores, blocks < NBLOCK)
@@ -118,7 +120,7 @@ def _index_scores(
         tl.store(OUT + row * NBLOCK + blocks, -float("inf"), blocks < NBLOCK)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["NREQ"])
 def _attention(
     Q,
     CACHE,
@@ -129,6 +131,8 @@ def _attention(
     SEQ,
     TABLE,
     OUT,
+    K_SCALE,
+    V_SCALE,
     q_s0: tl.constexpr,
     q_s1: tl.constexpr,
     cache_sb: tl.constexpr,
@@ -137,7 +141,7 @@ def _attention(
     table_s: tl.constexpr,
     sink_s0: tl.constexpr,
     sink_s1: tl.constexpr,
-    NREQ: tl.constexpr,
+    NREQ,
     NR: tl.constexpr,
     D: tl.constexpr,
     HQ: tl.constexpr,
@@ -150,8 +154,10 @@ def _attention(
     SPARSE: tl.constexpr,
     B: tl.constexpr,
     SCALE: tl.constexpr,
+    BYTE_CACHE: tl.constexpr,
+    HAS_SCALE: tl.constexpr,
 ):
-    row, head = tl.program_id(0), tl.program_id(1)
+    row, head = tl.program_id(0) // HQ, tl.program_id(0) % HQ
     req, active = _request_row(QSTART, row, NREQ, NR)
     length = tl.load(SEQ + req)
     pos = tl.load(POS + row)
@@ -179,11 +185,16 @@ def _attention(
         valid = valid & active
         pages = tl.load(TABLE + req * table_s + tokens // PAGE, valid, 0)
         base = (
-            pages[:, None] * cache_sb
+            pages[:, None].to(tl.int64) * cache_sb
             + kv_head * cache_sh
             + (tokens % PAGE)[:, None] * cache_sn
         )
-        key = tl.load(CACHE + base + dims[None, :], valid[:, None], 0).to(tl.float32)
+        key = tl.load(CACHE + base + dims[None, :], valid[:, None])
+        if BYTE_CACHE:
+            key = key.to(tl.float8e4nv, bitcast=True)
+        key = tl.where(valid[:, None], key.to(tl.float32), 0.0)
+        if HAS_SCALE:
+            key = (key * tl.load(K_SCALE)).to(tl.bfloat16).to(tl.float32)
         scores = tl.sum(query[None, :] * key, 1) * SCALE
         scores = tl.where(valid, scores, -float("inf"))
         next_max = tl.maximum(maximum, tl.max(scores, 0))
@@ -219,14 +230,20 @@ def _attention(
         valid = valid & active
         pages = tl.load(TABLE + req * table_s + tokens // PAGE, valid, 0)
         base = (
-            pages[:, None] * cache_sb
+            pages[:, None].to(tl.int64) * cache_sb
             + kv_head * cache_sh
             + (tokens % PAGE)[:, None] * cache_sn
         )
-        key = tl.load(CACHE + base + dims[None, :], valid[:, None], 0).to(tl.float32)
-        value = tl.load(CACHE + base + D + dims[None, :], valid[:, None], 0).to(
-            tl.float32
-        )
+        key = tl.load(CACHE + base + dims[None, :], valid[:, None])
+        value = tl.load(CACHE + base + D + dims[None, :], valid[:, None])
+        if BYTE_CACHE:
+            key = key.to(tl.float8e4nv, bitcast=True)
+            value = value.to(tl.float8e4nv, bitcast=True)
+        key = tl.where(valid[:, None], key.to(tl.float32), 0.0)
+        value = tl.where(valid[:, None], value.to(tl.float32), 0.0)
+        if HAS_SCALE:
+            key = (key * tl.load(K_SCALE)).to(tl.bfloat16).to(tl.float32)
+            value = (value * tl.load(V_SCALE)).to(tl.bfloat16).to(tl.float32)
         scores = tl.sum(query[None, :] * key, 1) * SCALE
         probability = tl.where(valid, tl.exp(scores - lse), 0)
         if not SPARSE:
@@ -239,13 +256,25 @@ def _attention(
     tl.store(OUT + row * HQ * D + head * D + dims, accumulator)
 
 
-def index_scores(query, weights, raw_layer, meta, positions, indexer, max_len, eps):
+def index_scores(
+    query,
+    weights,
+    raw_layer,
+    meta,
+    positions,
+    indexer,
+    max_len,
+    eps,
+    weight_scale=1.0,
+    pool_blocks=16,
+    num_warps=8,
+):
     blocks = triton.cdiv(max_len, 4)
     scores = torch.empty(
         (query.shape[0], blocks), dtype=torch.float32, device=query.device
     )
     cache = raw_layer.kv_cache
-    _index_scores[(query.shape[0], triton.cdiv(blocks, 16))](
+    _index_scores[(query.shape[0], triton.cdiv(blocks, pool_blocks))](
         query,
         weights,
         cache,
@@ -269,19 +298,35 @@ def index_scores(query, weights, raw_layer, meta, positions, indexer, max_len, e
         triton.next_power_of_2(query.shape[1]),
         cache.shape[2],
         blocks,
-        16,
+        pool_blocks,
         indexer.rope_dim,
         eps,
         indexer.head_dim**-0.5,
+        weight_scale,
+        num_warps=num_warps,
         enable_fp_fusion=False,
     )
     return scores
 
 
-def attend(query, cache, meta, positions, output, *, sink, window, selected=None):
+def attend(
+    query,
+    cache,
+    meta,
+    positions,
+    output,
+    *,
+    sink,
+    window,
+    selected=None,
+    k_scale=None,
+    v_scale=None,
+    block_tokens=32,
+    num_warps=4,
+):
     sparse = selected is not None
     dim = query.shape[2]
-    _attention[(query.shape[0], query.shape[1])](
+    _attention[(query.shape[0] * query.shape[1],)](
         query,
         cache,
         selected if sparse else query,
@@ -291,6 +336,8 @@ def attend(query, cache, meta, positions, output, *, sink, window, selected=None
         meta.seq_lens,
         meta.block_table,
         output,
+        k_scale if k_scale is not None else query,
+        v_scale if v_scale is not None else query,
         query.stride(0),
         query.stride(1),
         cache.stride(0),
@@ -310,8 +357,11 @@ def attend(query, cache, meta, positions, output, *, sink, window, selected=None
         sink.shape[0] if sink is not None else 0,
         triton.next_power_of_2(sink.shape[0]) if sink is not None else 1,
         sparse,
-        32,
+        block_tokens,
         dim**-0.5,
+        cache.dtype == torch.uint8,
+        k_scale is not None,
+        num_warps=num_warps,
         enable_fp_fusion=False,
     )
     return output

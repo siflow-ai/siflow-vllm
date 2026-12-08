@@ -16,6 +16,16 @@ class M2RMSNorm(nn.Module):
         self.keep_fp32 = keep_fp32
 
     def forward(self, x):
+        if x.is_cuda:
+            from .elementwise import rms_norm
+
+            return rms_norm(
+                x,
+                self.weight,
+                self.eps,
+                zero_centered=self.zero_centered,
+                keep_fp32=self.keep_fp32,
+            )
         y = x.float() * torch.rsqrt(
             x.float().square().mean(-1, keepdim=True) + self.eps
         )
@@ -26,6 +36,10 @@ class M2RMSNorm(nn.Module):
 def apply_rope(x, positions, *, dim, theta):
     if dim == 0:
         return x
+    if x.is_cuda:
+        from .elementwise import rotary
+
+        return rotary(x, positions, dim=dim, theta=theta)
     freq = theta ** (
         -torch.arange(0, dim, 2, device=x.device, dtype=torch.float32) / dim
     )
@@ -39,6 +53,10 @@ def apply_rope(x, positions, *, dim, theta):
 
 
 def m2_router(hidden_states, gating_output, topk, renormalize):
+    if gating_output.is_cuda:
+        from .elementwise import router
+
+        return router(gating_output, topk)
     selected, indices = gating_output[..., :-1].float().topk(topk, dim=-1)
     probabilities = torch.cat((selected, gating_output[..., -1:].float()), -1).softmax(
         -1
