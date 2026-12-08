@@ -39,6 +39,7 @@ _BACKEND_NAME_MAP: dict[str, Fp8MoeBackend] = {
     "aiter": Fp8MoeBackend.AITER_MXFP8,
     "triton": Fp8MoeBackend.TRITON_MXFP8,
     "humming": Fp8MoeBackend.HUMMING,
+    "emulation": Fp8MoeBackend.EMULATION,
 }
 
 
