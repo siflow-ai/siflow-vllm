@@ -248,6 +248,9 @@ class M2Attention(nn.Module):
             num_kv_heads=self.kv_heads,
             cache_config=cache_config,
             prefix=f"{prefix}.attn",
+            quant_config=quant_config
+            if cache_config.cache_dtype.startswith("fp8")
+            else None,
             # HF's left-window bound is inclusive; vLLM's cache window counts
             # the current token too. Use native HMA for page lifetime/MTP tails.
             per_layer_sliding_window=self.window + 1
@@ -540,11 +543,13 @@ class M2ForCausalLM(nn.Module):
             raise ValueError(
                 "Expected shared-selection, four-token mean-pooled normalized M2 ISA"
             )
-        if not mc.enforce_eager and vllm_config.cache_config.cache_dtype not in (
+        if vllm_config.cache_config.cache_dtype not in (
             "auto",
             "bfloat16",
+            "fp8",
+            "fp8_e4m3",
         ):
-            raise ValueError("M2 CUDA Graph currently requires BF16 KV")
+            raise ValueError("M2 CUDA supports BF16 or per-tensor E4M3 KV")
         hf_cls = get_class_from_dynamic_module(
             "modeling_m2.M2ForCausalLM", mc.model, revision=mc.revision
         )

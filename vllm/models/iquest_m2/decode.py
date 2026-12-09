@@ -7,6 +7,8 @@ from triton.language.extra.cuda import libdevice
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.triton_utils import tl, triton
 
+from .kv_cache import decode_kv, validate_cache
+
 
 @triton.jit
 def _request_row(QSTART, q, NREQ, R: tl.constexpr):
@@ -874,6 +876,9 @@ def _swa_prefill(
     SEQ,
     TABLE,
     OUT,
+    KS,
+    VS,
+    FP8: tl.constexpr,
     q_s0: tl.constexpr,
     q_s1: tl.constexpr,
     cb: tl.constexpr,
@@ -932,7 +937,9 @@ def _swa_prefill(
                 + (token % PAGE)[None, :] * cn
                 + d[:, None]
             )
-            key = tl.load(CACHE + address, (token < length)[None, :], 0)
+            key = decode_kv(
+                tl.load(CACHE + address, (token < length)[None, :], 0), KS, FP8
+            )
             score = tl.dot(query, key, out_dtype=tl.float32) * (D**-0.5)
             visible = (
                 validq[:, None]
@@ -960,7 +967,9 @@ def _swa_prefill(
                 + (token % PAGE)[None, :] * cn
                 + d[:, None]
             )
-            key = tl.load(CACHE + address, (token < length)[None, :], 0)
+            key = decode_kv(
+                tl.load(CACHE + address, (token < length)[None, :], 0), KS, FP8
+            )
             value = tl.load(
                 CACHE
                 + page[:, None] * cb
@@ -971,6 +980,7 @@ def _swa_prefill(
                 (token < length)[:, None],
                 0,
             )
+            value = decode_kv(value, VS, FP8)
             score = tl.dot(query, key, out_dtype=tl.float32) * (D**-0.5)
             visible = (
                 validq[:, None]
@@ -998,7 +1008,10 @@ def swa_prefill(
     window,
     block_query=None,
     block_key=64,
+    k_scale=None,
+    v_scale=None,
 ):
+    cache = validate_cache(cache, k_scale, v_scale)
     if block_query is None:
         # H20 crossover measurements favor 64 rows from 2048 tokens onward.
         # Small graph decode tiles remain explicitly selected by their callers.
@@ -1015,6 +1028,9 @@ def swa_prefill(
         meta.seq_lens,
         meta.block_table,
         output,
+        k_scale if k_scale is not None else query,
+        v_scale if v_scale is not None else query,
+        cache.dtype != torch.bfloat16,
         query.stride(0),
         query.stride(1),
         cache.stride(0),

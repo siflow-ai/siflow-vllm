@@ -6,6 +6,8 @@ import torch
 from vllm.models.iquest_m2.decode import _request_row
 from vllm.triton_utils import tl, triton
 
+from .kv_cache import CACHE_DTYPES, decode_kv, validate_cache
+
 
 @triton.jit
 def _partial(
@@ -18,6 +20,9 @@ def _partial(
     TABLE,
     VALUE,
     LSE,
+    KS,
+    VS,
+    FP8: tl.constexpr,
     QS: tl.constexpr,
     QH: tl.constexpr,
     CS: tl.constexpr,
@@ -56,8 +61,12 @@ def _partial(
         base = (
             page[:, None].to(tl.int64) * CS + kvhead * CH + (token % PAGE)[:, None] * CN
         )
-        key = tl.load(CACHE + base + d[None, :], valid[:, None], 0).to(tl.float32)
-        value = tl.load(CACHE + base + D + d[None, :], valid[:, None], 0).to(tl.float32)
+        key = decode_kv(
+            tl.load(CACHE + base + d[None, :], valid[:, None], 0), KS, FP8
+        ).to(tl.float32)
+        value = decode_kv(
+            tl.load(CACHE + base + D + d[None, :], valid[:, None], 0), VS, FP8
+        ).to(tl.float32)
         score = tl.sum(q[None, :] * key, 1) * (D**-0.5)
         score = tl.where(valid, score, -float("inf"))
         next_max = tl.maximum(maximum, tl.max(score, 0))
@@ -119,10 +128,13 @@ def _merge(
     tl.store(OUT + (row * HQ + head) * D + d, tl.where(den > 0, acc, 0))
 
 
-def sparse_decode(query, cache, meta, positions, output, *, sink, selected):
+def sparse_decode(
+    query, cache, meta, positions, output, *, sink, selected, k_scale=None, v_scale=None
+):
+    cache = validate_cache(cache, k_scale, v_scale)
     block_tokens = 128
     splits = 8 if query.shape[0] * query.shape[1] < 96 else 1
-    assert cache.dtype == query.dtype == torch.bfloat16
+    assert query.dtype == torch.bfloat16 and cache.dtype in CACHE_DTYPES
     n, h, d = query.shape
     partial = torch.empty(n, h, splits, d, device=query.device, dtype=torch.float32)
     lse = torch.empty(n, h, splits, device=query.device, dtype=torch.float32)
@@ -137,6 +149,9 @@ def sparse_decode(query, cache, meta, positions, output, *, sink, selected):
         meta.block_table,
         partial,
         lse,
+        k_scale if k_scale is not None else query,
+        v_scale if v_scale is not None else query,
+        cache.dtype != torch.bfloat16,
         query.stride(0),
         query.stride(1),
         cache.stride(0),

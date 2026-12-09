@@ -16,6 +16,7 @@ from vllm.v1.attention.backends.triton_attn import (
 from .decode import attend, prepare_index_pool, swa_prefill
 from .flashinfer import prefill
 from .flashinfer_sparse import sparse_prefill, supports_fp32_decode
+from .kv_cache import CACHE_DTYPES
 from .selection import select_index_blocks
 
 
@@ -115,7 +116,7 @@ class M2AttentionImpl(TritonAttentionImpl):
         if (
             not graph_decode
             and owner.use_isa
-            and kv_cache.dtype == torch.bfloat16
+            and kv_cache.dtype in CACHE_DTYPES
             and kv_cache.shape[1] == 1
             and kv_cache.is_contiguous()
             and owner.config.isa_indexer_fixed_suffix_blocks > 0
@@ -137,6 +138,22 @@ class M2AttentionImpl(TritonAttentionImpl):
                     output,
                     sink=owner.sink_token,
                     selected=selected,
+                    k_scale=layer._k_scale,
+                    v_scale=layer._v_scale,
+                )
+            if kv_cache.dtype != torch.bfloat16:
+                from .sparse_decode import sparse_decode
+
+                return sparse_decode(
+                    query,
+                    kv_cache,
+                    meta,
+                    owner.positions,
+                    output,
+                    sink=owner.sink_token,
+                    selected=selected,
+                    k_scale=layer._k_scale,
+                    v_scale=layer._v_scale,
                 )
             return sparse_prefill(
                 query,
@@ -150,7 +167,8 @@ class M2AttentionImpl(TritonAttentionImpl):
         if (
             not graph_decode
             and owner.window is not None
-            and kv_cache.dtype == query.dtype == torch.bfloat16
+            and kv_cache.dtype in CACHE_DTYPES
+            and query.dtype == torch.bfloat16
         ):
             return swa_prefill(
                 query,
@@ -160,11 +178,14 @@ class M2AttentionImpl(TritonAttentionImpl):
                 output,
                 sink=owner.sink_token,
                 window=owner.window,
+                k_scale=layer._k_scale,
+                v_scale=layer._v_scale,
             )
         if (
             graph_decode
             and not owner.use_isa
-            and kv_cache.dtype == query.dtype == torch.bfloat16
+            and kv_cache.dtype in CACHE_DTYPES
+            and query.dtype == torch.bfloat16
         ):
             # Reuse the two-pass tiled kernel: globally normalized BF16 P,
             # FP32 scores/LSE/PV, including learned zero-valued sink tokens.
@@ -180,8 +201,10 @@ class M2AttentionImpl(TritonAttentionImpl):
                 else owner.max_model_len,
                 block_query=16,
                 block_key=128,
+                k_scale=layer._k_scale,
+                v_scale=layer._v_scale,
             )
-        if graph_decode and owner.use_isa and kv_cache.dtype == torch.bfloat16:
+        if graph_decode and owner.use_isa and kv_cache.dtype in CACHE_DTYPES:
             from .sparse_decode import sparse_decode
 
             return sparse_decode(
@@ -192,6 +215,8 @@ class M2AttentionImpl(TritonAttentionImpl):
                 output,
                 sink=owner.sink_token,
                 selected=selected,
+                k_scale=layer._k_scale,
+                v_scale=layer._v_scale,
             )
         return attend(
             query,

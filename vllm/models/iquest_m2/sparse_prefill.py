@@ -13,13 +13,16 @@ from vllm.models.iquest_m2.decode import _request_row, attend
 from vllm.models.iquest_m2.flashinfer_sparse import _correct
 from vllm.triton_utils import tl, triton
 
+from .kv_cache import CACHE_DTYPES, decode_kv, validate_cache
+
 MIN_QUERY_TOKENS = 256
 
 
 def supports_tensor_core_prefill(query, cache):
     return (
         query.shape[0] >= MIN_QUERY_TOKENS
-        and query.dtype == cache.dtype == torch.bfloat16
+        and query.dtype == torch.bfloat16
+        and cache.dtype in CACHE_DTYPES
         and query.is_contiguous()
         and cache.is_contiguous()
         and cache.shape[1] == 1
@@ -42,6 +45,9 @@ def _bounds_cache(
     TABLE,
     SEQ,
     FLAG,
+    KS,
+    VS,
+    FP8: tl.constexpr,
     CS: tl.constexpr,
     CN: tl.constexpr,
     TS: tl.constexpr,
@@ -56,23 +62,25 @@ def _bounds_cache(
         token = begin + tl.arange(0, B)
         d = tl.arange(0, 2 * D)
         page = tl.load(TABLE + req * TS + token // PAGE, token < length, 0)
-        bits = (
-            tl.load(
-                CACHE
-                + page[:, None].to(tl.int64) * CS
-                + (token % PAGE)[:, None] * CN
-                + d[None, :],
-                (token < length)[:, None],
-                0,
-            ).to(tl.uint32)
-            & 32767
+        raw = tl.load(
+            CACHE
+            + page[:, None].to(tl.int64) * CS
+            + (token % PAGE)[:, None] * CN
+            + d[None, :],
+            (token < length)[:, None],
+            0,
         )
+        if FP8:
+            raw = decode_kv(raw, tl.where(d[None, :] < D, KS, VS), True)
+            bits = raw.to(tl.uint16, bitcast=True).to(tl.uint32) & 32767
+        else:
+            bits = raw.to(tl.uint32) & 32767
         limit = tl.where(d < D, 19328, 22400)
         if tl.sum(tl.sum((bits > limit[None, :]).to(tl.int32), 1), 0) > 0:
             tl.atomic_and(FLAG, 0)
 
 
-def check_domain(query, cache, meta):
+def check_domain(query, cache, meta, k_scale=None, v_scale=None):
     # Q/K <=2**24, V <=2**48 keep every scaled product safely in FP32.
     # Byte comparisons include infinities and NaNs, without any host sync.
     flag = torch.ones(1, device=query.device, dtype=torch.int32)
@@ -80,10 +88,13 @@ def check_domain(query, cache, meta):
         query.view(torch.uint16), flag, query.numel(), 4096, num_warps=4
     )
     _bounds_cache[(meta.seq_lens.shape[0], max(1, triton.cdiv(meta.max_seq_len, 128)))](
-        cache.view(torch.uint16),
+        cache.view(torch.uint16) if cache.dtype == torch.bfloat16 else cache,
         meta.block_table,
         meta.seq_lens,
         flag,
+        k_scale if k_scale is not None else query,
+        v_scale if v_scale is not None else query,
+        cache.dtype != torch.bfloat16,
         cache.stride(0),
         cache.stride(2),
         meta.block_table.stride(0),
@@ -127,6 +138,9 @@ def _tensor_core(
     VALUE,
     LSE,
     FLAG,
+    KS,
+    VS,
+    FP8: tl.constexpr,
     QS: tl.constexpr,
     QH: tl.constexpr,
     CS: tl.constexpr,
@@ -166,6 +180,8 @@ def _tensor_core(
             base = physical.to(tl.int64) * CS + (token % PAGE) * CN
             k = tl.load(CACHE + base[None, :] + dim[:, None], valid[None, :], 0)
             v = tl.load(CACHE + base[:, None] + D + dim[None, :], valid[:, None], 0)
+            k = decode_kv(k, KS, FP8)
+            v = decode_kv(v, VS, FP8)
             k = _scale32(k.to(tl.float32)).to(tl.bfloat16)
             v = _scale32(v.to(tl.float32)).to(tl.bfloat16)
             score = _unscale(tl.dot(q, k, out_dtype=tl.float32), 64) * (D**-0.5)
@@ -218,12 +234,19 @@ def tensor_core_prefill(
     block_k=128,
     warps=4,
     stages=3,
+    k_scale=None,
+    v_scale=None,
 ):
-    assert query.dtype == cache.dtype == torch.bfloat16 and cache.shape[1] == 1
+    cache = validate_cache(cache, k_scale, v_scale)
+    assert (
+        query.dtype == torch.bfloat16
+        and cache.dtype in CACHE_DTYPES
+        and cache.shape[1] == 1
+    )
     n, h, d = query.shape
     if n == 0:
         return output
-    flag = check_domain(query, cache, meta)
+    flag = check_domain(query, cache, meta, k_scale, v_scale)
     values = torch.empty(n, h, d, device=query.device, dtype=torch.float32)
     lse = torch.empty(n, h, device=query.device, dtype=torch.float32)
     _tensor_core[(n,)](
@@ -237,6 +260,9 @@ def tensor_core_prefill(
         values,
         lse,
         flag,
+        k_scale if k_scale is not None else query,
+        v_scale if v_scale is not None else query,
+        cache.dtype != torch.bfloat16,
         query.stride(0),
         query.stride(1),
         cache.stride(0),
@@ -282,5 +308,7 @@ def tensor_core_prefill(
         selected=selected,
         block_tokens=128,
         guard=flag,
+        k_scale=k_scale,
+        v_scale=v_scale,
     )
     return output
