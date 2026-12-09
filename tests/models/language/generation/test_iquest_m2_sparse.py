@@ -141,3 +141,35 @@ def test_simt_sparse_dummy_positions_match_selection():
     )
     torch.cuda.synchronize()
     torch.testing.assert_close(actual, expected, atol=0.004, rtol=0.01)
+
+
+@pytest.mark.parametrize("requests", [1, 3, 7, 15, 16])
+def test_compact_runtime_request_count_matches_physical_pages(requests):
+    from vllm.models.iquest_m2.flashinfer_sparse import _compact
+
+    n, topk, page = requests * 3, 8, 16
+    starts = torch.arange(0, n + 1, 3, device="cuda", dtype=torch.int32)
+    table = torch.randperm(requests * 2, device="cuda").int().reshape(requests, 2)
+    selected = torch.arange(topk, device="cuda", dtype=torch.int32).repeat(n, 1)
+    # An unaligned view exercises the runtime position-pointer contract.
+    positions = torch.full((n + 1,), 17, device="cuda", dtype=torch.int64)[1:]
+    indptr = torch.arange(0, (n + 1) * topk, topk, device="cuda", dtype=torch.int32)
+    output = torch.full((n * topk,), -1, device="cuda", dtype=torch.int32)
+    _compact[(n,)](
+        selected,
+        positions,
+        starts,
+        table,
+        indptr,
+        output,
+        2,
+        requests,
+        32,
+        topk,
+        page,
+        8,
+        num_warps=8,
+    )
+    req = torch.arange(n, device="cuda") // 3
+    expected = table[req, 0, None] * page + selected
+    assert torch.equal(output.reshape(n, topk), expected)

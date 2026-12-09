@@ -103,6 +103,7 @@ def select_blocks(
         (rows, topk // 4 if compact else topk), device=scores.device, dtype=torch.int32
     )
     valid = torch.empty_like(selected, dtype=torch.bool)
+    # Keep one warp of request lanes across changing small-batch boundaries.
     _sort_expand[(rows,)](
         values,
         ids,
@@ -115,7 +116,7 @@ def select_blocks(
         topk,
         max_len,
         requests,
-        triton.next_power_of_2(requests),
+        triton.next_power_of_2(max(32, requests)),
         triton.next_power_of_2(max(k, topk // 4)),
         compact,
     )
@@ -163,7 +164,7 @@ def expand_gathered(selected, positions, meta, *, topk, max_len):
         topk,
         max_len,
         requests,
-        triton.next_power_of_2(requests),
+        triton.next_power_of_2(max(32, requests)),
         triton.next_power_of_2(topk),
     )
     return output

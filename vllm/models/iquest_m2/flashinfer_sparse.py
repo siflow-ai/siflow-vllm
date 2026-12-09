@@ -13,7 +13,7 @@ def supports_fp32_decode():
     return torch.float32 in filename_safe_dtype_map
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["NREQ"], do_not_specialize_on_alignment=["POS"])
 def _compact(
     SELECTED,
     POS,
@@ -22,7 +22,7 @@ def _compact(
     INDPTR,
     IDS,
     TABLE_S: tl.constexpr,
-    NREQ: tl.constexpr,
+    NREQ,
     NR: tl.constexpr,
     TOPK: tl.constexpr,
     PAGE: tl.constexpr,
@@ -114,6 +114,7 @@ def sparse_prefill(query, cache, meta, positions, output, *, sink, selected):
         )
         state = meta.m2_simt_state = (n, wrapper, indices, indptr.to(query.device))
     n, wrapper, indices, indptr_gpu = state
+    # One warp covers ragged tails without compiling each request count.
     _compact[(n,)](
         selected,
         positions,
@@ -123,7 +124,7 @@ def sparse_prefill(query, cache, meta, positions, output, *, sink, selected):
         indices,
         meta.block_table.stride(0),
         meta.query_start_loc.shape[0] - 1,
-        triton.next_power_of_2(meta.query_start_loc.shape[0] - 1),
+        triton.next_power_of_2(max(32, meta.query_start_loc.shape[0] - 1)),
         topk,
         cache.shape[2],
         triton.next_power_of_2(topk),
