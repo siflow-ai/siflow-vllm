@@ -11,7 +11,10 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA requ
     "lengths,queries", [([91, 67, 48], [19, 1, 5]), ([17], [17]), ([32768], [2048])]
 )
 @pytest.mark.parametrize("sinks", [0, 8])
-def test_tiled_swa_preserves_probability_precision(lengths, queries, sinks):
+@pytest.mark.parametrize("block_query", [32, 64])
+def test_tiled_swa_preserves_probability_precision(
+    lengths, queries, sinks, block_query
+):
     from vllm.models.iquest_m2.decode import attend, swa_prefill
 
     torch.manual_seed(57)
@@ -54,7 +57,14 @@ def test_tiled_swa_preserves_probability_precision(lengths, queries, sinks):
         block_tokens=128,
     )
     actual = swa_prefill(
-        query, cache, meta, pos, torch.empty_like(query), sink=sink, window=512
+        query,
+        cache,
+        meta,
+        pos,
+        torch.empty_like(query),
+        sink=sink,
+        window=512,
+        block_query=block_query,
     )
     # Both use BF16 normalized P and FP32 QK/PV accumulation. Different QK
     # reduction orders can cross a BF16 probability rounding boundary.

@@ -234,3 +234,56 @@ def test_empty_indexer_rank_pads_without_launching_zero_row_topk(monkeypatch, ro
     torch.cuda.synchronize()
     assert result.shape == (rows, topk)
     assert bool((result == max_len).all())
+
+
+@pytest.mark.parametrize("block_size", [16, 64])
+def test_shared_query_queue_builds_once_per_forward_capture(monkeypatch, block_size):
+    from vllm.config import VllmConfig
+    from vllm.forward_context import set_forward_context
+    from vllm.models.iquest_m2 import decode
+
+    calls = []
+    original = decode._build_query_tiles
+
+    class CountLaunches:
+        def __getitem__(self, grid):
+            launch = original[grid]
+
+            def call(*args, **kwargs):
+                calls.append(grid)
+                return launch(*args, **kwargs)
+
+            return call
+
+    monkeypatch.setattr(decode, "_build_query_tiles", CountLaunches())
+    starts = torch.tensor([0, 2, 7, 7], device="cuda", dtype=torch.int32)
+    meta = SimpleNamespace(query_start_loc=starts)
+    decode.query_tiles(meta, 8, block_size)
+    assert len(calls) == 1
+    config = VllmConfig()
+    graphs = []
+    outputs = []
+    # Deliberately reuse the metadata across two independent graph captures.
+    for expected_launches in [2, 3]:
+        graph = torch.cuda.CUDAGraph()
+        with set_forward_context({}, config, num_tokens=8), torch.cuda.graph(graph):
+            req, rows = decode.query_tiles(meta, 8, block_size)
+            a = req.clone(), rows.clone()
+            req2, rows2 = decode.query_tiles(meta, 8, block_size)
+            b = req2.clone(), rows2.clone()
+        assert len(calls) == expected_launches
+        graphs.append(graph)
+        outputs.append((a, b))
+    for graph, (a, b) in zip(graphs, outputs):
+        starts.copy_(torch.tensor([0, 0, 1, 7], device="cuda", dtype=torch.int32))
+        req.fill_(99)
+        graph.replay()
+        assert torch.equal(a[0], b[0])
+        assert torch.equal(a[1], b[1])
+        assert a[0].cpu().tolist() == [1, 2, -1, -1]
+        assert a[1][:2].cpu().tolist() == [0, 1]
+        starts.copy_(torch.tensor([0, 3, 5, 7], device="cuda", dtype=torch.int32))
+        req.fill_(99)
+        graph.replay()
+        assert a[0].cpu().tolist() == [0, 1, 2, -1]
+        assert a[1][:3].cpu().tolist() == [0, 3, 5]

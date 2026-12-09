@@ -286,10 +286,29 @@ class M2Attention(nn.Module):
             self.index_cache(raw, raw, raw)
         packed, _ = self.qkv_proj(x)
         q, k, v = packed.split((self.q_size, self.kv_size, self.kv_size), -1)
-        q = self.q_norm(q.reshape(-1, self.heads, self.dim))
-        k = self.k_norm(k.reshape(-1, self.kv_heads, self.dim))
-        q = apply_rope(q, positions, dim=self.rope_dim, theta=self.config.rope_theta)
-        k = apply_rope(k, positions, dim=self.rope_dim, theta=self.config.rope_theta)
+        if packed.is_cuda and dtype == torch.bfloat16:
+            from .qk_norm_rope import norm_rope
+
+            q, k = norm_rope(
+                packed,
+                positions,
+                self.q_norm,
+                self.k_norm,
+                self.heads,
+                self.kv_heads,
+                self.rope_dim,
+                self.config.rope_theta,
+                self.max_model_len,
+            )
+        else:
+            q = self.q_norm(q.reshape(-1, self.heads, self.dim))
+            k = self.k_norm(k.reshape(-1, self.kv_heads, self.dim))
+            q = apply_rope(
+                q, positions, dim=self.rope_dim, theta=self.config.rope_theta
+            )
+            k = apply_rope(
+                k, positions, dim=self.rope_dim, theta=self.config.rope_theta
+            )
         y = self.attn(q.to(dtype).flatten(1), k.to(dtype).flatten(1), v)
         y, _ = self.o_proj(y)
         return y

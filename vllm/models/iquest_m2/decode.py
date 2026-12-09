@@ -4,6 +4,7 @@
 import torch
 from triton.language.extra.cuda import libdevice
 
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.triton_utils import tl, triton
 
 
@@ -292,7 +293,19 @@ def query_tiles(meta, num_queries, block_size):
         )
         row = torch.empty_like(req)
         queues[block_size] = req, row
-    if created or torch.cuda.is_current_stream_capturing():
+    capturing = torch.cuda.is_current_stream_capturing()
+    needs_build = created or capturing
+    built = None
+    key = (id(meta), block_size, capturing)
+    if is_forward_context_available():
+        context = get_forward_context()
+        if context.batch_descriptor is None and context.ubatch_slices is None:
+            # V2 FULL capture/eager creates a fresh ForwardContext per call.
+            # Layers in a KV group share metadata and therefore this queue.
+            # Keep PW/DBO's existing rebuild behavior across their segments.
+            built = context.additional_kwargs.setdefault("m2_built_query_tiles", set())
+            needs_build = created or key not in built
+    if needs_build:
         req, row = queues[block_size]
         # Graph replay can change request boundaries in the same padded batch.
         # Clear unused queue entries before rebuilding the active tiles.
@@ -306,6 +319,8 @@ def query_tiles(meta, num_queries, block_size):
             block_size,
             128,
         )
+        if built is not None:
+            built.add(key)
     return queues[block_size]
 
 
@@ -981,9 +996,13 @@ def swa_prefill(
     *,
     sink,
     window,
-    block_query=32,
+    block_query=None,
     block_key=64,
 ):
+    if block_query is None:
+        # H20 crossover measurements favor 64 rows from 2048 tokens onward.
+        # Small graph decode tiles remain explicitly selected by their callers.
+        block_query = 64 if query.shape[0] >= 2048 else 32
     tile_req, tile_row = query_tiles(meta, query.shape[0], block_query)
     _swa_prefill[(tile_req.shape[0], query.shape[1])](
         query,
