@@ -196,6 +196,7 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
         return activation in [
             MoEActivation.SILU,
             MoEActivation.SWIGLUSTEP,
+            MoEActivation.SITU,
             MoEActivation.SWIGLUOAI_UNINTERLEAVE,
         ]
 

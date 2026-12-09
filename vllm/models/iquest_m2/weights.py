@@ -17,6 +17,13 @@ def _m2_weight_param(params, target, source, value):
         raise ValueError(
             f"{source} ({value.dtype}) is incompatible with {target} ({param.dtype})."
         )
+    if source.endswith(("weight_scale", "weight_scale_inv")):
+        encoded = (torch.uint8, torch.float8_e8m0fnu)
+        if (value.dtype in encoded) != (param.dtype in encoded):
+            raise ValueError(
+                f"{source}: E8M0 exponent bytes and floating FP8 scales "
+                "require matching checkpoint quantization configurations"
+            )
     return param
 
 
@@ -33,8 +40,10 @@ def load_m2_weights(module, weights, num_experts):
     fused_expert_shards = {
         "w13_weight": ("w1", "w3"),
         "w13_weight_scale": ("w1", "w3"),
+        "w13_weight_scale_inv": ("w1", "w3"),
         "w2_weight": ("w2",),
         "w2_weight_scale": ("w2",),
+        "w2_weight_scale_inv": ("w2",),
     }
     loaded = set()
     for name, value in weights:
