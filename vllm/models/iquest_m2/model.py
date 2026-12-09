@@ -22,6 +22,7 @@ from vllm.model_executor.layers.fused_moe import FusedMoEFactory
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
+    ReplicatedLinear,
     RowParallelLinear,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -42,6 +43,21 @@ from .ops import M2RMSNorm, apply_rope, m2_router
 def _single_node_tp_group():
     group = get_tp_group()
     return group if group.world_size > 1 and get_node_count() == 1 else None
+
+
+def m2_replicated_projection(in_features, out_features, prefix, quant_config):
+    # These projections were nn.Linear in the BF16/MXFP8 adapter. Opt in only
+    # for explicitly listed weight-only exports, leaving existing formats alone.
+    if quant_config is not None and quant_config.get_name() == "quant_tool":
+        return ReplicatedLinear(
+            in_features,
+            out_features,
+            bias=False,
+            return_bias=False,
+            quant_config=quant_config,
+            prefix=prefix,
+        )
+    return nn.Linear(in_features, out_features, bias=False)
 
 
 class M2OEEmbedding(nn.Module):
@@ -111,6 +127,10 @@ class M2MoE(nn.Module):
         super().__init__()
         if config.moe_sink_expert_gate_value is None:
             raise ValueError("Initial CUDA adapter requires a fixed shared-expert gate")
+        if quant_config is not None and quant_config.get_name() == "quant_tool":
+            for name in (f"{prefix}.gate", f"{prefix}.shared_experts.sink_gate"):
+                if quant_config.is_layer_quantized(name):
+                    raise ValueError("M2 router and sink gates must remain FP32")
         self.gate = nn.Linear(
             config.hidden_size,
             config.num_local_experts,
@@ -120,11 +140,17 @@ class M2MoE(nn.Module):
         self.sink_gate = nn.Parameter(
             torch.empty(1, config.hidden_size, dtype=torch.float32)
         )
-        self.fc1_latent_proj = nn.Linear(
-            config.hidden_size, config.moe_latent_size, bias=False
+        self.fc1_latent_proj = m2_replicated_projection(
+            config.hidden_size,
+            config.moe_latent_size,
+            f"{prefix}.fc1_latent_proj",
+            quant_config,
         )
-        self.fc2_latent_proj = nn.Linear(
-            config.moe_latent_size, config.hidden_size, bias=False
+        self.fc2_latent_proj = m2_replicated_projection(
+            config.moe_latent_size,
+            config.hidden_size,
+            f"{prefix}.fc2_latent_proj",
+            quant_config,
         )
         self.experts = FusedMoEFactory(
             num_experts=config.num_local_experts,
@@ -260,7 +286,7 @@ class M2Attention(nn.Module):
         )
         object.__setattr__(self.attn, "m2_owner", self)
         if self.use_isa and targets:
-            self.indexer = M2Indexer(config, f"{prefix}.indexer")
+            self.indexer = M2Indexer(config, f"{prefix}.indexer", quant_config)
             raw_config = copy(cache_config)
             raw_config.cache_dtype = "auto"
             raw_config.calculate_kv_scales = False
@@ -429,7 +455,12 @@ class M2Model(nn.Module):
         with torch.device("meta"):
             oe = hf.M2OverEncoding(config)
         oe.embedding = M2OEEmbedding(oe.offsets, config.oe_n_embed_per_ngram)
-        oe.proj = nn.Linear(oe.proj.in_features, oe.proj.out_features, bias=False)
+        oe.proj = m2_replicated_projection(
+            oe.proj.in_features,
+            oe.proj.out_features,
+            f"{prefix}.over_encoding.proj",
+            vllm_config.quant_config,
+        )
         self.over_encoding = oe
         owners = hf.indexcache_owners(config)
         targets = {}

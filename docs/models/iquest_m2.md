@@ -78,6 +78,60 @@ No scale-conversion workaround is required with that runtime. See the
 Deployment configuration and results are saved under
 `/volume/hisys-share/alan/codex/m2-vllm-cuda-mxfp8-mtp1-20261208/`.
 
+## Per-matrix E4M3 W8A16 exports
+
+The `quant_tool` loader accepts the following **ordinary FP8**, weight-only
+contract directly, without converting its JSON to ModelOpt MXFP8:
+
+```json
+{
+  "quant_method": "quant_tool",
+  "quant_algo": "MIXED_PRECISION",
+  "activation_quantization": false,
+  "kv_cache_quant_algo": null,
+  "quantized_layers": {
+    "model.layers.0.mlp.gate_proj": {
+      "quant_algo": "W8A16_FP8",
+      "weight_name": "model.layers.0.mlp.gate_proj.weight",
+      "weight_scale": "model.layers.0.mlp.gate_proj.weight_scale",
+      "scale_granularity": "tensor",
+      "scale_dtype": "float32",
+      "native_layout": true
+    }
+  }
+}
+```
+
+List every quantized matrix by its checkpoint module name; each weight is
+E4M3 `[N,K]` and each `weight_scale` is an FP32 scalar. No `input_scale` is
+created, and activations stay BF16. Unlisted modules keep their existing
+floating-point precision. QKV and gate/up fused groups must be entirely FP8
+or entirely unquantized; all routed matrices in a given MoE layer must also
+share the same precision. Independent gate/up and Q/K/V scale values are
+preserved without merging scales or requantizing the weight payload.
+
+This includes QKV/O, dense/shared/routed experts, latent projections, optional
+Indexer projections, OE projection and the learned MTP block/`eh_proj`.
+Router/sink gate computation stays FP32 and OE tables stay on CPU. The MTP
+metadata is remapped from checkpoint names to native draft-layer names.
+Embedding tables and the LM head are not part of this weight-only export.
+KV cache dtype is selected independently with `--kv-cache-dtype`.
+
+On H20 use `--quantization quant_tool --linear-backend marlin` with the native
+MoE selector (`--moe-backend auto`, which selects Marlin for this export), or
+explicitly choose `marlin` when all routed layers are quantized. Hopper
+auto-selection of Humming failed JIT compilation in the test environment; the
+override is local to this weight-only method. The same applies to the draft model's
+`moe_backend`: use `auto` if its routed experts remain BF16. Native Marlin
+repacks weights once at load time and performs weight-only execution in both
+prefill and decode. It does not turn this recipe into W8A8.
+
+**Numerical detail:** the checkpoint's scales are loaded as FP32, but native
+Marlin converts its internal scale representation to the activation dtype.
+Thus arbitrary FP32 scales can incur BF16 rounding; this is not a promise of
+FP32 scale arithmetic. Weight-only format support does not establish full-model
+accuracy or performance on a new checkpoint.
+
 ## CUDA Graph and MTP
 
 `FULL_DECODE_ONLY` captures the complete decode/verification model forward.

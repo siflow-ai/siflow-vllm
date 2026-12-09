@@ -14,13 +14,14 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.models.utils import (
+    WeightsMapper,
     get_draft_quant_config,
     make_empty_intermediate_tensors_factory,
     maybe_prefix,
 )
 from vllm.v1.attention.backend import max_decode_query_len
 
-from .model import M2DecoderLayer, M2ForCausalLM
+from .model import M2DecoderLayer, M2ForCausalLM, m2_replicated_projection
 from .ops import M2RMSNorm
 from .weights import load_m2_weights
 
@@ -49,12 +50,25 @@ class M2MTP(nn.Module):
         )
         self.enorm = M2RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.hnorm = M2RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
-        self.eh_proj = nn.Linear(cfg.hidden_size * 2, cfg.hidden_size, bias=False)
         block_config = copy(cfg)
         block_config.isa = False
         quant = get_draft_quant_config(vllm_config)
         if quant is not None:
             quant.packed_modules_mapping = self.packed_modules_mapping.copy()
+            if quant.get_name() == "quant_tool":
+                quant.apply_vllm_mapper(
+                    WeightsMapper(
+                        orig_to_new_prefix={
+                            "model.mtp.layers.0.model_layer.": maybe_prefix(
+                                prefix, f"layers.{cfg.num_hidden_layers}."
+                            ),
+                            "model.mtp.layers.0.": maybe_prefix(prefix, ""),
+                        }
+                    )
+                )
+        self.eh_proj = m2_replicated_projection(
+            cfg.hidden_size * 2, cfg.hidden_size, maybe_prefix(prefix, "eh_proj"), quant
+        )
         layer = M2DecoderLayer(
             block_config,
             hf,

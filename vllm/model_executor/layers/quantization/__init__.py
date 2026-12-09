@@ -16,6 +16,7 @@ QuantizationMethods = Literal[
     "awq",
     "auto_awq",
     "fp8",
+    "quant_tool",
     "fbgemm_fp8",
     "fp_quant",
     "modelopt",
@@ -151,6 +152,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
     from .moe_wna16 import MoeWNA16Config
     from .mxfp4 import GptOssMxfp4Config, Mxfp4Config
     from .online.base import OnlineQuantizationConfig
+    from .quant_tool import QuantToolConfig
     from .torchao import TorchAOConfig
 
     method_to_config: dict[str, type[QuantizationConfig]] = {
@@ -168,6 +170,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
         "gptq": AutoGPTQConfig,
         "gptq_marlin": AutoGPTQConfig,
         "compressed-tensors": CompressedTensorsConfig,
+        "quant_tool": QuantToolConfig,
         "experts_int8": ExpertsInt8Config,
         "quark": QuarkConfig,
         "moe_wna16": MoeWNA16Config,

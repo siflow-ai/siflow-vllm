@@ -72,8 +72,10 @@ def transform_query(q, weights, norm, inv_freq, positions, *, rope_dim, eps):
 
 
 class M2Indexer(nn.Module):
-    def __init__(self, config, prefix):
+    def __init__(self, config, prefix, quant_config=None):
         super().__init__()
+        if quant_config is not None and quant_config.get_name() != "quant_tool":
+            quant_config = None
         self.num_heads = config.isa_indexer_n_heads
         self.head_dim = config.isa_indexer_head_dim
         self.head_aggregation = config.isa_indexer_head_aggregation
@@ -84,12 +86,14 @@ class M2Indexer(nn.Module):
             self.num_heads * self.head_dim,
             bias=False,
             prefix=f"{prefix}.idx_q",
+            quant_config=quant_config,
         )
         self.idx_k = ReplicatedLinear(
             config.hidden_size,
             self.head_dim,
             bias=False,
             prefix=f"{prefix}.idx_k",
+            quant_config=quant_config,
         )
         self.idx_w = (
             ReplicatedLinear(
@@ -97,6 +101,7 @@ class M2Indexer(nn.Module):
                 self.num_heads,
                 bias=False,
                 prefix=f"{prefix}.idx_w",
+                quant_config=quant_config,
             )
             if self.head_aggregation == "weighted_sum"
             else None
